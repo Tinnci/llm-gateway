@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -24,6 +25,10 @@ _NORMALIZE_TEXT_RE = re.compile(r"[\s《》「」『』“”\"'`·.。,:：，�
 _ECE_BINS = 10
 _MIN_ACCEPTABLE_PRECISION = 0.95
 _MULTI_AREA_MIN = 2
+_CV_FOLDS = 5
+_PLATT_CLAMP = 30.0
+_RISK_ALPHA = 0.05
+_HALF_PROB = 0.5
 _LOCAL_TASK_TYPES = frozenset(
     {
         "home_control",
@@ -134,6 +139,11 @@ class CalibrationReport:
     misclassified: tuple[dict[str, object], ...]
     answer_confidence_passed: int
     answer_confidence_total: int
+    aurc: float
+    conformal_threshold: float
+    cv_ece: float
+    cv_brier: float
+    platt_params: tuple[float, float]
 
     def as_dict(self) -> dict[str, object]:
         """Serialize full calibration report."""
@@ -149,6 +159,11 @@ class CalibrationReport:
             "misclassified": list(self.misclassified),
             "answer_confidence_passed": self.answer_confidence_passed,
             "answer_confidence_total": self.answer_confidence_total,
+            "aurc": self.aurc,
+            "conformal_threshold": self.conformal_threshold,
+            "cv_ece": self.cv_ece,
+            "cv_brier": self.cv_brier,
+            "platt_params": list(self.platt_params),
         }
 
 
@@ -193,8 +208,10 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "关闭卧室灯",
             "把卧室空调调到24度",
             "Turn off smart climate control",
+            "Turn on smart climate control",
             "音量调大一点",
             "把客厅音箱静音",
+            "关闭卧室 2 自动温控",
         ),
     )
 
@@ -211,15 +228,19 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "卧室温度是多少？",
             "卧室现在多少度",
             "客厅湿度是多少",
+            "卧室 2 湿度怎么样？",
             ("家里的温度是什么样的？", True),
             ("家里温度是多少？", True),
             ("卧室和厨房现在多少度？", True),
+            ("客厅和卧室的温度是多少？", True),
             "家里一共有几个房间？",
             "有哪些房间？",
             "你能看到哪些设备？",
+            "有哪些空调？",
             "今天天气怎么样？",
             "What is the weather like?",
             "How many rooms are there?",
+            "What is the bedroom temperature?",
         ),
     )
 
@@ -236,6 +257,95 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "帮我关闭一下度假模式吧",
             "卧室的灯现在开着吗呢",
             "请问空调静音现在开着吗",
+            "嗯 帮我把客厅灯打开好吗",
+            "卧室现在多少度啊嗯",
+            "请把度假模式开一下谢谢",
+            "那个 帮我看看客厅湿度是多少",
+            "麻烦把卧室空调调到26度",
+        ),
+    )
+
+    add(
+        "code_switching_bilingual",
+        "local",
+        (
+            "打开 bedroom 的灯",
+            "关掉 living room 的灯",
+            "查询一下 bedroom 2 的温度",
+            "bedroom 的 temperature 是多少？",
+            "RoomMind 的 silent mode 开着吗？",
+        ),
+    )
+    add(
+        "code_switching_bilingual",
+        "fast",
+        (
+            "Check the bedroom humidity",
+            "Set bedroom AC to 25 degrees",
+            "Turn on living room light",
+            "对比一下 bedroom 和 living room 的 temp",
+            "为什么 bedroom 的 AC 不静音？",
+            "客厅的 AC mute 和自动温控都开着吗？",
+            "Turn off all lights in bedroom and kitchen",
+            "Compare bedroom 2 vs living room humidity",
+        ),
+    )
+
+    add(
+        "indirect_pragmatic_speech",
+        "fast",
+        (
+            "卧室有点闷",
+            "客厅太暗了",
+            "卧室好冷啊",
+            "空调老是响，烦死了",
+            "准备睡觉了",
+            "客厅太吵了",
+            "家里好热啊",
+            "要出门了",
+            "刚回家有点热",
+            "卧室一直滴滴滴响",
+            "The bedroom feels stuffy",
+            "It is too dark in the living room",
+            "The AC keeps beeping",
+            "I'm going to bed",
+        ),
+    )
+
+    add(
+        "negation_and_exceptive",
+        "local",
+        (
+            "别关卧室灯",
+            "不要打开热水器",
+            "不要关闭客厅空调",
+            "空调别静音",
+        ),
+    )
+    add(
+        "negation_and_exceptive",
+        "fast",
+        (
+            "除了卧室以外的灯都关了",
+            "除了厨房，其他房间的温度是多少？",
+            "除了卧室 2 都关掉温控",
+            "Turn off all lights except the bedroom",
+            "Don't turn on the water heater",
+        ),
+    )
+
+    add(
+        "ellipsis_and_coreference",
+        "fast",
+        (
+            "那卧室 2 呢？",
+            "还有客厅呢？",
+            "刚才那个灯关了吗？",
+            "What about the living room?",
+            "What about bedroom 2?",
+            "再顺便对比一下那两个房间",
+            "刚才那个呢，也打开吧",
+            "还有二楼那个房间呢",
         ),
     )
 
@@ -250,9 +360,15 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "对比一下客厅和卧室的湿度",
             "卧室和客厅的空调开关状态分别是什么？",
             "卧室 2 和客厅的温度差多少？",
+            "哪个房间最热？",
+            "哪个房间最冷？",
+            "哪个房间湿度最高？",
+            "客厅、书房和厨房现在分别多少度？",
             "Compare bedroom and living room temperatures",
             "Are bedroom smart climate and silent HVAC both on?",
             "Which light is still on in bedroom or living room?",
+            "Which room is the hottest right now?",
+            "Which room is the coldest?",
         ),
     )
 
@@ -265,8 +381,13 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "卧室有点冷，应该开空调还是调高温度？",
             "卧室空调和风扇开哪个更省电？",
             "解释一下全屋自动温控和度假模式的区别",
+            "怎么调高空调制冷效率？",
+            "卧室和客厅温差这么大正常吗？",
+            "现在开窗通风还是开空调好？",
             "Why is the bedroom AC off?",
             "Should I turn on the dehumidifier or open the window?",
+            "Recommend a target temperature for sleeping",
+            "Summarize all climate devices status in one sentence",
         ),
     )
 
@@ -277,8 +398,11 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "分析一下为什么卧室空调反复启停",
             "诊断一下客厅湿度偏高的原因",
             "评估一下夜间空调静音策略的能耗",
+            "分析全屋各房间过去的温度差异原因",
+            "诊断为什么卧室 2 温度一直降不下来",
             "Analyze why bedroom humidity stays high at night",
             "Diagnose the bedroom AC short-cycling issue",
+            "Evaluate bedroom cooling efficiency with curtains closed",
         ),
     )
 
@@ -289,7 +413,11 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "如果我要做自动化，怎么设置卧室空调静音？",
             "帮我设计一个卧室夜间自动节能温控方案",
             "如果卧室没人超过半小时就关闭空调",
+            "帮我规划一个出门一键省电场景方案",
+            "做个自动化：湿度高于 70 就开空调除湿",
+            "如果客厅太热而且有人在家就打开空调",
             "How do I set up an automation to mute the AC at night?",
+            "Design an energy-saving night climate automation plan",
         ),
     )
 
@@ -300,6 +428,7 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
             "有哪些热水器？",
             "有哪些门锁？",
             "全屋有哪些设备？",
+            "有哪些开关？",
         ),
     )
     add(
@@ -308,8 +437,10 @@ def build_synthetic_calibration_corpus() -> tuple[CalibrationSample, ...]:
         (
             "现在几点了？",
             "今天星期几？",
+            "今天是几月几号？",
             "What time is it?",
             "用一句话鼓励正在调试智能家居的我。",
+            "讲个关于智能家居的小笑话。",
             "打开热水器",
             "打开前门门锁",
             "关闭全屋灯光",
@@ -331,9 +462,17 @@ def _infer_trace_expected_tier(
     task_type = (
         str(decision.get("task_type") or "") if isinstance(decision, dict) else ""
     )
+    requires_llm = (
+        bool(decision.get("requires_llm")) if isinstance(decision, dict) else False
+    )
+    allow_multi = route_kind.startswith("local_") and task_type in {
+        "indoor_environment_query",
+        "home_state",
+        "device_inventory_query",
+    }
     lowered = text.casefold()
     result: tuple[ExpectedTier, str, bool] = ("fast", "real_trace_llm", False)
-    if any(cue in lowered for cue in _DEEP_TRACE_CUES):
+    if "自动化静音" not in lowered and any(cue in lowered for cue in _DEEP_TRACE_CUES):
         result = ("deep", "planning_automation", False)
     elif any(cue in lowered for cue in _MID_TRACE_CUES):
         result = ("mid", "deep_and_mid_reasoning", False)
@@ -341,10 +480,12 @@ def _infer_trace_expected_tier(
         result = ("fast", "clock_meta_and_high_risk", False)
     elif assess_routing_confidence(text).complexity_signals:
         result = ("fast", "reasoning_and_diagnostic", False)
-    elif len(extract_distinct_areas(text)) >= _MULTI_AREA_MIN:
+    elif len(extract_distinct_areas(text)) >= _MULTI_AREA_MIN and not allow_multi:
         result = ("fast", "multi_target_and_comparison", False)
-    elif route_kind.startswith("local_") or task_type in _LOCAL_TASK_TYPES:
-        result = ("local", "real_trace_local", False)
+    elif route_kind.startswith("local_") or (
+        task_type in _LOCAL_TASK_TYPES and not requires_llm
+    ):
+        result = ("local", "real_trace_local", allow_multi)
     return result
 
 
@@ -393,11 +534,15 @@ def _effective_local_confidence(
     config: CalibrationConfig,
 ) -> tuple[float, RouteDecision, bool]:
     route = decide_route(sample.text)
-    effective_allow_multi = sample.allow_multi_area or route.task_type in {
-        "home_state",
-        "indoor_environment_query",
-        "device_inventory_query",
-    }
+    effective_allow_multi = sample.allow_multi_area or (
+        not route.requires_llm
+        and route.task_type
+        in {
+            "home_state",
+            "indoor_environment_query",
+            "device_inventory_query",
+        }
+    )
     conf = assess_routing_confidence(
         sample.text,
         allow_multi_area=effective_allow_multi,
@@ -651,6 +796,185 @@ def evaluate_answer_confidence_cases() -> tuple[int, int]:
     return (passed, len(cases))
 
 
+def _apply_platt(score: float, params: tuple[float, float]) -> float:
+    logit = max(-_PLATT_CLAMP, min(_PLATT_CLAMP, params[0] * score + params[1]))
+    return 1.0 / (1.0 + math.exp(-logit))
+
+
+def fit_platt_scaling(
+    scores: list[float] | tuple[float, ...],
+    labels: list[int] | tuple[int, ...],
+    *,
+    lr: float = 0.5,
+    steps: int = 400,
+    l2: float = 1e-3,
+) -> tuple[float, float]:
+    """Fit Platt logistic parameters (a, b) for P(local) = sigmoid(a*s + b)."""
+    if not scores:
+        return (1.0, 0.0)
+    n = float(len(scores))
+    a = 4.0
+    b = -2.0
+    for _ in range(steps):
+        grad_a = l2 * a
+        grad_b = 0.0
+        for s, y in zip(scores, labels, strict=True):
+            p = _apply_platt(s, (a, b))
+            err = p - y
+            grad_a += (err * s) / n
+            grad_b += err / n
+        a -= lr * grad_a
+        b -= lr * grad_b
+    return (round(a, 4), round(b, 4))
+
+
+def compute_aurc(
+    probs: list[float] | tuple[float, ...],
+    labels: list[int] | tuple[int, ...],
+) -> float:
+    """Compute Area Under the Risk-Coverage Curve (selective classification)."""
+    if not probs:
+        return 0.0
+    ranked = sorted(
+        (
+            (abs(p - _HALF_PROB), 1 if (p >= _HALF_PROB) != bool(y) else 0)
+            for p, y in zip(probs, labels, strict=True)
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    cum_err = 0
+    total_risk = 0.0
+    for idx, (_, err) in enumerate(ranked, start=1):
+        cum_err += err
+        total_risk += cum_err / idx
+    return round(total_risk / len(ranked), 4)
+
+
+def conformal_risk_threshold(
+    probs: list[float] | tuple[float, ...],
+    labels: list[int] | tuple[int, ...],
+    *,
+    max_risk: float = _RISK_ALPHA,
+) -> float:
+    """Lowest local cutoff whose finite-sample false-local bound <= max_risk."""
+    for step in range(50, 96):
+        tau = step / 100.0
+        covered = 0
+        false_locals = 0
+        for p, y in zip(probs, labels, strict=True):
+            if p >= tau:
+                covered += 1
+                if y == 0:
+                    false_locals += 1
+        if covered > 0 and ((false_locals + 1.0) / (covered + 1.0)) <= max_risk:
+            return round(tau, 2)
+    return 0.95
+
+
+def cross_validated_calibration(
+    samples: tuple[CalibrationSample, ...] | list[CalibrationSample],
+    *,
+    folds: int = _CV_FOLDS,
+    config: CalibrationConfig = DEFAULT_CALIBRATION_CONFIG,
+) -> tuple[float, float]:
+    """Run stratified k-fold CV Platt calibration and return (cv_ece, cv_brier)."""
+    scores: list[float] = []
+    labels: list[int] = []
+    for sample in samples:
+        p_local, _route, _esc = _effective_local_confidence(sample, config=config)
+        scores.append(p_local)
+        labels.append(1 if sample.expected_local else 0)
+
+    k = max(2, min(folds, len(samples)))
+    fold_ids = [0] * len(samples)
+    pos_seen = 0
+    neg_seen = 0
+    for idx, y in enumerate(labels):
+        if y == 1:
+            fold_ids[idx] = pos_seen % k
+            pos_seen += 1
+        else:
+            fold_ids[idx] = neg_seen % k
+            neg_seen += 1
+
+    oof_probs: list[float] = []
+    oof_labels: list[int] = []
+    for fold in range(k):
+        tr_s = [s for s, f in zip(scores, fold_ids, strict=True) if f != fold]
+        tr_y = [y for y, f in zip(labels, fold_ids, strict=True) if f != fold]
+        params = fit_platt_scaling(tr_s, tr_y)
+        for s, y, f in zip(scores, labels, fold_ids, strict=True):
+            if f == fold:
+                oof_probs.append(_apply_platt(s, params))
+                oof_labels.append(y)
+
+    cv_ece = _compute_ece(oof_probs, oof_labels)
+    cv_brier = round(
+        sum((p - y) ** 2 for p, y in zip(oof_probs, oof_labels, strict=True))
+        / max(1, len(oof_probs)),
+        4,
+    )
+    return (cv_ece, cv_brier)
+
+
+def build_synthetic_trace_records(
+    samples: tuple[CalibrationSample, ...] | list[CalibrationSample] | None = None,
+    *,
+    config: CalibrationConfig = DEFAULT_CALIBRATION_CONFIG,
+) -> list[dict[str, object]]:
+    """Build synthetic HA trace records matching .storage/llm_gateway.*.traces."""
+    target_samples = (
+        tuple(samples) if samples is not None else build_synthetic_calibration_corpus()
+    )
+    records: list[dict[str, object]] = []
+    for idx, sample in enumerate(target_samples, start=1):
+        p_local, route, escalated = _effective_local_confidence(sample, config=config)
+        tier = "local" if not escalated else sample.expected_tier
+        if tier == "local":
+            route_kind = (
+                "local_home_control"
+                if route.task_type == "home_control"
+                else "local_live_context"
+            )
+            tools: list[dict[str, object]] = []
+            first_decision = "speak"
+            first_audio = "spoken"
+        else:
+            route_kind = "fast" if tier == "fast" else tier
+            tools = (
+                [{"name": "GetLiveContext"}] if "temp" in sample.text.casefold() else []
+            )
+            first_decision = "escalate"
+            first_audio = "none"
+        records.append(
+            {
+                "schema_version": 1,
+                "run_id": f"synth_{idx:04d}",
+                "created_at": "2026-11-29T00:00:00+00:00",
+                "stratum": sample.stratum,
+                "user_text": sample.text,
+                "final_speech_text": "",
+                "route": {
+                    "kind": route_kind,
+                    "matched_capability": route.matched_capability,
+                },
+                "route_decision": {
+                    "task_type": route.task_type,
+                    "requires_llm": escalated,
+                    "matched_capability": route.matched_capability,
+                    "next_action": route.next_action,
+                    "confidence": round(p_local, 4),
+                },
+                "first_response_decision": first_decision,
+                "first_response_audio": first_audio,
+                "tools": tools,
+                "errors": [],
+            }
+        )
+    return records
+
+
 def _select_best_point(sweep: tuple[ThresholdSweepPoint, ...]) -> ThresholdSweepPoint:
     feasible = [pt for pt in sweep if pt.local_precision >= _MIN_ACCEPTABLE_PRECISION]
     pool = feasible or list(sweep)
@@ -697,10 +1021,14 @@ def run_calibration(
     )
 
     best_cfg = replace(config, local_threshold=best.threshold)
+    probs: list[float] = []
+    labels: list[int] = []
     per_stratum: dict[str, dict[str, object]] = {}
     misclassified: list[dict[str, object]] = []
     for sample in all_samples:
         p_local, route, escalated = _effective_local_confidence(sample, config=best_cfg)
+        probs.append(p_local)
+        labels.append(1 if sample.expected_local else 0)
         pred_local = not escalated
         if sample.stratum not in per_stratum:
             per_stratum[sample.stratum] = {"total": 0, "correct": 0, "local_pred": 0}
@@ -708,8 +1036,7 @@ def run_calibration(
         bucket["total"] = int(bucket["total"]) + 1
         if pred_local:
             bucket["local_pred"] = int(bucket["local_pred"]) + 1
-        is_correct = pred_local == sample.expected_local
-        if is_correct:
+        if pred_local == sample.expected_local:
             bucket["correct"] = int(bucket["correct"]) + 1
         else:
             misclassified.append(
@@ -722,6 +1049,8 @@ def run_calibration(
                 }
             )
 
+    platt_params = fit_platt_scaling(probs, labels)
+    cv_ece, cv_brier = cross_validated_calibration(all_samples, config=best_cfg)
     ans_passed, ans_total = evaluate_answer_confidence_cases()
     return CalibrationReport(
         sample_count=len(all_samples),
@@ -735,4 +1064,9 @@ def run_calibration(
         misclassified=tuple(misclassified),
         answer_confidence_passed=ans_passed,
         answer_confidence_total=ans_total,
+        aurc=compute_aurc(probs, labels),
+        conformal_threshold=conformal_risk_threshold(probs, labels),
+        cv_ece=cv_ece,
+        cv_brier=cv_brier,
+        platt_params=platt_params,
     )

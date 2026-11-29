@@ -2972,3 +2972,21 @@ def test_format_tool_strips_unsupported_sentinels_and_top_level_keys(
     assert params["properties"]["nested"]["items"] == [{"type": "string"}]
     # Must serialize cleanly without TypeError in api._request
     assert json.dumps(formatted, ensure_ascii=False)
+
+
+def test_normalize_tool_args_widens_live_context_for_multi_target_queries() -> None:
+    widened = conv_mod._normalize_tool_args(
+        "GetLiveContext",
+        {"domain": "switch", "area": "卧室", "name": "卧室自动温控"},
+        user_text="卧室自动温控和空调静音都开着吗？",
+    )
+    assert "name" not in widened
+    assert "area" not in widened
+    assert "domain" not in widened
+
+    single = conv_mod._normalize_tool_args(
+        "GetLiveContext",
+        {"domain": "switch", "area": "卧室", "name": "卧室自动温控"},
+        user_text="卧室自动温控开着吗？",
+    )
+    assert single == {"domain": "switch", "area": "卧室", "name": "卧室自动温控"}

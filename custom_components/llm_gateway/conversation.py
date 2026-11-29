@@ -32,7 +32,10 @@ from .capabilities import (
     environment_metric_from_text,
     plan_multi_intent,
 )
-from .confidence import evaluate_local_answer_confidence
+from .confidence import (
+    assess_routing_confidence,
+    evaluate_local_answer_confidence,
+)
 from .const import (
     CONF_TEMPERATURE,
     CONF_TOP_P,
@@ -297,6 +300,9 @@ def _parse_tool_calls(
     return mark_external_tool_calls(calls)
 
 
+_MULTI_ITEM_MIN = 2
+
+
 def _normalize_tool_args(
     tool_name: str,
     args: object,
@@ -321,6 +327,20 @@ def _normalize_tool_args(
         name = normalized.get("name")
         if isinstance(name, str) and _is_generic_live_context_name(name):
             normalized.pop("name", None)
+        if user_text:
+            conf = assess_routing_confidence(user_text)
+            if conf.should_escalate_to_llm:
+                normalized.pop("name", None)
+                if (
+                    len(conf.distinct_areas) >= _MULTI_ITEM_MIN
+                    or len(conf.distinct_domains) >= _MULTI_ITEM_MIN
+                    or any(
+                        kw in user_text for kw in ("全屋", "静音", "度假", "哪个房间")
+                    )
+                ):
+                    normalized.pop("area", None)
+                if len(conf.distinct_domains) >= _MULTI_ITEM_MIN:
+                    normalized.pop("domain", None)
     return normalized
 
 

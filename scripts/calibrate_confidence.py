@@ -8,7 +8,10 @@ import json
 import sys
 from pathlib import Path
 
-from custom_components.llm_gateway.calibration import run_calibration
+from custom_components.llm_gateway.calibration import (
+    build_synthetic_trace_records,
+    run_calibration,
+)
 
 
 def _load_payload(trace_arg: str | None) -> object:
@@ -28,8 +31,20 @@ def main() -> int:
         "--traces",
         help="Optional path to .storage llm_gateway traces JSON, or '-' for stdin.",
     )
+    parser.add_argument(
+        "--export-synthetic-traces",
+        help="Optional path to write synthetic trace records JSON.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args()
+
+    if args.export_synthetic_traces:
+        records = build_synthetic_trace_records()
+        out_path = Path(args.export_synthetic_traces)
+        out_path.write_text(
+            json.dumps({"data": {"records": records}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     payload = _load_payload(args.traces)
     report = run_calibration(real_traces_payload=payload)
@@ -41,10 +56,17 @@ def main() -> int:
         f"Samples: {report.sample_count} "
         f"(synthetic={report.synthetic_count}, real_only={report.real_trace_count})"
     )
+    platt_a, platt_b = report.platt_params
     print(
         f"Recommended threshold: {report.recommended_threshold:.2f} | "
         f"Current ({report.current_point.threshold:.2f}): "
         f"acc={report.current_point.accuracy:.3f}"
+    )
+    print(
+        f"AURC={report.aurc:.4f} | "
+        f"Conformal(alpha=0.05)={report.conformal_threshold:.2f} | "
+        f"5-fold CV ECE={report.cv_ece:.4f}, Brier={report.cv_brier:.4f} | "
+        f"Platt=(a={platt_a:.3f}, b={platt_b:.3f})"
     )
     print(
         "Thresh | LocCov | LocPrec | EscRec | FalseLoc | "

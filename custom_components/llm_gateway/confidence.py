@@ -43,33 +43,77 @@ _HOME_DEVICE_GUARD_RE = re.compile(
 )
 
 _AREA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("卧室 2", re.compile(r"卧室\s*2|次卧|客卧")),
-    ("客厅 2", re.compile(r"客厅\s*2")),
-    ("主卧", re.compile(r"主卧")),
-    ("卧室", re.compile(r"卧室")),
-    ("客厅", re.compile(r"客厅")),
-    ("厨房", re.compile(r"厨房")),
-    ("餐厅", re.compile(r"餐厅")),
-    ("书房", re.compile(r"书房")),
-    ("卫生间", re.compile(r"卫生间|洗手间|厕所")),
-    ("阳台", re.compile(r"阳台")),
-    ("浴室", re.compile(r"浴室")),
-    ("玄关", re.compile(r"玄关")),
-    ("走廊", re.compile(r"走廊")),
+    (
+        "卧室 2",
+        re.compile(
+            r"卧室\s*[2二]|次卧|客卧|\bbedroom\s*2\b|\bsecond\s+bedroom\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("客厅 2", re.compile(r"客厅\s*[2二]")),
+    ("主卧", re.compile(r"主卧|\bmaster\s+bedroom\b", re.IGNORECASE)),
+    ("卧室", re.compile(r"卧室|\bbedroom\b", re.IGNORECASE)),
+    ("客厅", re.compile(r"客厅|\bliving\s*room\b", re.IGNORECASE)),
+    ("厨房", re.compile(r"厨房|\bkitchen\b", re.IGNORECASE)),
+    ("餐厅", re.compile(r"餐厅|\bdining\s*room\b", re.IGNORECASE)),
+    ("书房", re.compile(r"书房|\bstudy\b|\boffice\b", re.IGNORECASE)),
+    (
+        "卫生间",
+        re.compile(r"卫生间|洗手间|厕所|\brestroom\b|\btoilet\b", re.IGNORECASE),
+    ),
+    ("阳台", re.compile(r"阳台|\bbalcony\b", re.IGNORECASE)),
+    ("浴室", re.compile(r"浴室|\bbathroom\b", re.IGNORECASE)),
+    ("玄关", re.compile(r"玄关|\bentryway\b|\bhallway\b", re.IGNORECASE)),
+    ("走廊", re.compile(r"走廊|\bcorridor\b", re.IGNORECASE)),
 )
 
 _DOMAIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("temperature", re.compile(r"温度|几度|多少度|冷|(?<![电加散])热(?![水泵风量])")),
-    ("humidity", re.compile(r"湿度|潮湿|干燥")),
-    ("air_quality", re.compile(r"空气质量|pm2\.?5|co2|tvoc|甲醛", re.IGNORECASE)),
-    ("climate", re.compile(r"空调|暖气|温控|roommind", re.IGNORECASE)),
-    ("switch", re.compile(r"开关|插座|电热毯|度假模式|静音")),
-    ("light", re.compile(r"灯|照明")),
-    ("fan", re.compile(r"风扇|循环扇")),
-    ("cover", re.compile(r"窗帘|卷帘")),
-    ("lock", re.compile(r"门锁|门禁")),
-    ("media_player", re.compile(r"音箱|播放器|homepod|电视", re.IGNORECASE)),
-    ("water_heater", re.compile(r"热水器")),
+    (
+        "temperature",
+        re.compile(
+            r"温度|几度|多少度|冷|(?<![电加散])热(?![水泵风量])|"
+            r"\b(?:temp|temperature|degrees?|warm|hot|cold|cool)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "humidity",
+        re.compile(r"湿度|潮湿|干燥|\b(?:humidity|humid|dry|stuffy)\b", re.IGNORECASE),
+    ),
+    (
+        "air_quality",
+        re.compile(r"空气质量|pm2\.?5|co2|tvoc|甲醛|\bair\s*quality\b", re.IGNORECASE),
+    ),
+    (
+        "climate",
+        re.compile(
+            r"空调|暖气|温控|roommind|\b(?:ac|a/c|hvac|climate|thermostat|silent\s*mode)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "switch",
+        re.compile(
+            r"开关|插座|电热毯|度假模式|静音|"
+            r"\b(?:switch(?:es)?|plug|outlet|vacation\s*mode|silent)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "light",
+        re.compile(r"灯|照明|\b(?:light|lights|lamp|brightness)\b", re.IGNORECASE),
+    ),
+    ("fan", re.compile(r"风扇|循环扇|\bfans?\b", re.IGNORECASE)),
+    (
+        "cover",
+        re.compile(r"窗帘|卷帘|\b(?:curtains?|blinds?|covers?)\b", re.IGNORECASE),
+    ),
+    ("lock", re.compile(r"门锁|门禁|\blocks?\b", re.IGNORECASE)),
+    (
+        "media_player",
+        re.compile(r"音箱|播放器|homepod|电视|\b(?:speaker|tv|media)\b", re.IGNORECASE),
+    ),
+    ("water_heater", re.compile(r"热水器|\bwater\s*heater\b", re.IGNORECASE)),
 )
 
 _QUERY_SLOT_RE = re.compile(
@@ -79,15 +123,24 @@ _QUERY_SLOT_RE = re.compile(
 
 _COMPLEX_REASONING_RE = re.compile(
     r"(对比|比较|相比|区别|差异|差多少|相差|温差|温度差|为什么|为啥|原因|建议|推荐|分析|评估|诊断|"
-    r"总结|汇总|解释一下|分别|哪个更|哪一个更|更冷|更热|更干|更潮|适合|值得|"
+    r"总结|汇总|解释一下|分别|哪个更|哪一个更|哪个房间|哪屋|"
+    r"(?<!调到)(?<!开到)(?<!设到)(?:最冷|最热|最干|最潮|最高|最低|最亮|最暗|最吵|最省电)|"
+    r"更冷|更热|更干|更潮|适合|值得|"
     r"要做自动化|做个自动化|怎么(?:设置|配置|调|办|处理|解决)|"
     r"还是.{1,10}(?:好|更|合适|省电)|应该.{1,12}还是|"
     r"哪个.{0,4}(?:忘关|没关|开着|耗电)|都(?:开着|关着|打开|关闭)|"
     r"如果.{0,16}(?:就|怎么|要)|"
+    r"除了.{1,10}(?:以外|外|都|别|其他|其余)|"
+    r"有点闷|太闷了|太暗了|太吵了|好冷啊|好热啊|太冷了|太热了|"
+    r"老是响|一直响|滴滴滴|烦死了|准备睡觉|要睡了|刚回家|要出门|"
+    r"^(?:那|还有).{1,12}呢[？?]?$|刚才那个|"
     r"\b(?:compare|comparison|difference|why|reason|recommend|suggest|advice|"
-    r"analyze|analyse|diagnose|summarize|explain|"
+    r"analyze|analyse|diagnose|summarize|explain|except|"
+    r"hottest|coldest|warmest|driest|humidest|loudest|brightest|"
     r"which\s+is\s+(?:better|colder|warmer|hotter|drier|more)|"
     r"which\s+(?:light|switch|room|ac|device)|both\s+(?:on|off)|"
+    r"too\s+(?:hot|cold|loud|dark|humid|stuffy)|beeping|going\s+to\s+bed|"
+    r"what\s+about|"
     r"how\s+(?:do\s+i|to)\s+(?:set\s+up|configure|automate)|should\s+i)\b)",
     re.IGNORECASE,
 )
