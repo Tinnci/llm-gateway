@@ -13,6 +13,11 @@ from .capability_executor import (
     roommind_control_candidate,
     unsafe_action_intent_reason,
 )
+from .confidence import (
+    RoutingConfidence,
+    assess_routing_confidence,
+    is_clock_time_query,
+)
 from .static_context import InventoryQuerySpec, classify_inventory_query
 
 TaskFamily = Literal[
@@ -792,21 +797,75 @@ def _device_state_target(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _inventory_route(inventory_spec: InventoryQuerySpec) -> RouteDecision:
+def _inventory_route(
+    inventory_spec: InventoryQuerySpec,
+    routing_conf: RoutingConfidence | None = None,
+) -> RouteDecision:
     """Build a local deterministic route for an inventory/capability query."""
     family: TaskFamily = (
         "home_capability"
         if inventory_spec.task_type in {"capability_query", "exposed_context_query"}
         else "home_inventory"
     )
+    confidence = routing_conf.score if routing_conf is not None else 0.98
+    metadata = (
+        {"confidence_breakdown": routing_conf.as_dict()}
+        if routing_conf is not None
+        else {}
+    )
     return RouteDecision(
         task_family=family,
         task_type=inventory_spec.task_type,
-        confidence=0.98,
+        confidence=confidence,
         next_action="execute_local",
         route="local_static_context",
         matched_capability=family,
+        metadata=metadata,
     )
+
+
+def _escalated_home_llm_route(
+    assessment: RoutingConfidence,
+    *,
+    requires_live_home_context: bool,
+) -> RouteDecision:
+    """Route a complex or low-confidence query to a fast/mid LLM."""
+    task_type: TaskType = (
+        "home_state" if requires_live_home_context else "general_conversation"
+    )
+    task_family: TaskFamily = (
+        "home_state" if requires_live_home_context else "general_conversation"
+    )
+    route_kind: Literal["fast", "mid"] = (
+        "mid" if assessment.recommended_route == "mid" else "fast"
+    )
+    return RouteDecision(
+        task_family=task_family,
+        task_type=task_type,
+        confidence=assessment.score,
+        requires_live_home_context=requires_live_home_context,
+        requires_llm=True,
+        allowed_tools=("GetLiveContext",) if requires_live_home_context else (),
+        next_action="answer_with_llm",
+        route=route_kind,
+        matched_capability="llm_complexity_escalation",
+        metadata={
+            "confidence_breakdown": assessment.as_dict(),
+            "escalation_reason": assessment.escalation_reason,
+        },
+    )
+
+
+def _environment_or_escalated_route(
+    text: str,
+    *,
+    confidence: float,
+) -> RouteDecision:
+    """Route simple multi-area readings locally; escalate complex queries to LLM."""
+    env_conf = assess_routing_confidence(text, allow_multi_area=True)
+    if env_conf.should_escalate_to_llm:
+        return _escalated_home_llm_route(env_conf, requires_live_home_context=True)
+    return _environment_route(text, confidence=confidence)
 
 
 def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
@@ -837,13 +896,32 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             matched_capability="general_conversation",
         )
 
+    if is_clock_time_query(value):
+        return RouteDecision(
+            task_family="general_conversation",
+            task_type="general_conversation",
+            confidence=0.92,
+            requires_llm=True,
+            next_action="answer_with_llm",
+            route="fast",
+            matched_capability="general_conversation",
+            metadata={"reason": "clock_or_date_query"},
+        )
+
+    routing_conf = assess_routing_confidence(value)
+
     if device_state := _device_state_target(value):
+        if routing_conf.should_escalate_to_llm:
+            return _escalated_home_llm_route(
+                routing_conf,
+                requires_live_home_context=True,
+            )
         domain, target_hint = device_state
         attribute = device_state_attribute(value, domain)
         return RouteDecision(
             task_family="home_state",
             task_type="device_state_query",
-            confidence=0.9,
+            confidence=routing_conf.score,
             requires_live_home_context=True,
             allowed_tools=("GetLiveContext",),
             next_action="call_tool_then_local_render",
@@ -859,6 +937,7 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
                 if attribute == "state"
                 else attribute,
                 "capability_contract": _contract_metadata("device_state_query"),
+                "confidence_breakdown": routing_conf.as_dict(),
             },
         )
 
@@ -889,8 +968,12 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
 
     if _HIGH_RISK_RE.search(value):
         inventory_spec = classify_inventory_query(value)
-        if inventory_spec is not None and inventory_spec.capability != "control":
-            return _inventory_route(inventory_spec)
+        if (
+            inventory_spec is not None
+            and inventory_spec.capability != "control"
+            and not routing_conf.should_escalate_to_llm
+        ):
+            return _inventory_route(inventory_spec, routing_conf)
         return RouteDecision(
             task_family="home_control",
             task_type="high_risk",
@@ -915,11 +998,18 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
         return _environment_route(value, confidence=0.88)
 
     if _looks_like_environment_state_question(value):
-        return _environment_route(value, confidence=0.82)
+        return _environment_or_escalated_route(value, confidence=0.82)
 
     inventory_spec = classify_inventory_query(value)
     if inventory_spec is not None:
-        return _inventory_route(inventory_spec)
+        if routing_conf.should_escalate_to_llm:
+            if routing_conf.distinct_areas or routing_conf.distinct_domains:
+                return _escalated_home_llm_route(
+                    routing_conf,
+                    requires_live_home_context=True,
+                )
+        else:
+            return _inventory_route(inventory_spec, routing_conf)
 
     if _is_location_dependent(value, normalized):
         has_location = _has_explicit_location(value)
@@ -1010,7 +1100,7 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
         )
 
     if _HOME_STATE_RE.search(value):
-        return _environment_route(value, confidence=0.74)
+        return _environment_or_escalated_route(value, confidence=0.74)
 
     if english_knowledge := _english_stable_knowledge_route(value):
         return english_knowledge
@@ -1087,6 +1177,14 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             next_action="answer_with_llm",
             route="fast",
             matched_capability="content_generation",
+        )
+
+    if routing_conf.should_escalate_to_llm and (
+        routing_conf.distinct_areas or routing_conf.distinct_domains
+    ):
+        return _escalated_home_llm_route(
+            routing_conf,
+            requires_live_home_context=True,
         )
 
     return _unknown("no_capability_match")

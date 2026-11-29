@@ -148,6 +148,8 @@ def classify_route(  # noqa: PLR0911
     decision = route_decision or decide_route(text)
     if decision.route == "deep" or decision.next_action == "plan_async":
         return "deep"
+    if decision.route == "mid":
+        return "mid"
     if decision.requires_external_info and decision.next_action == "search":
         return "mid"
     if decision.task_family == "location_dependent_query":

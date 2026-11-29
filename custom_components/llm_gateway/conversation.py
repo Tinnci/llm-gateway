@@ -32,6 +32,7 @@ from .capabilities import (
     environment_metric_from_text,
     plan_multi_intent,
 )
+from .confidence import evaluate_local_answer_confidence
 from .const import (
     CONF_TEMPERATURE,
     CONF_TOP_P,
@@ -1003,57 +1004,124 @@ class LLMGatewayConversationEntity(
                 loop_context,
                 self._live_context_services(chat_log),
             )
-            if loop_result is not None:
-                frame = loop_result.dialogue_frame
-                if frame is not None:
-                    stack = self._dialogue_frames.setdefault(
-                        pending_key,
-                        DialogueFrameStack(),
-                    )
-                    transitions = stack.push(frame)
-                    for transition in transitions:
-                        self._mark_run(
-                            runtime,
-                            run_id,
-                            f"dialogue/frame_{transition.kind}",
-                            attrs=transition.as_dict(),
-                        )
-                for event in loop_result.trace_events:
-                    attrs = dict(event.attrs)
-                    if event.stage == "local_route_clarify":
-                        attrs.update(
-                            {
-                                "dialogue_frame": frame.as_dict() if frame else {},
-                                "dialogue_frame_stack": (
-                                    self._dialogue_frames[pending_key].as_dict()
-                                    if frame is not None
-                                    and pending_key in self._dialogue_frames
-                                    else {}
-                                ),
-                            }
-                        )
+            if loop_result is None:
+                self._mark_run(
+                    runtime,
+                    run_id,
+                    "local_capability_execute",
+                    status="error",
+                    attrs={
+                        **route_decision.as_dict(),
+                        "reason": "executor_not_applicable",
+                        "llm_used": False,
+                    },
+                )
+                await self._speak(chat_log, "这个操作我还不能本地执行，请换个说法。")
+
+                return await self._async_finalize_turn(
+                    user_input,
+                    chat_log,
+                    started,
+                    _local_route_trace(
+                        "local_action",
+                        "capability_executor",
+                        first_response,
+                        route_decision,
+                    ),
+                    run_id,
+                    turn_token,
+                )
+
+            frame = loop_result.dialogue_frame
+            if frame is not None:
+                stack = self._dialogue_frames.setdefault(
+                    pending_key,
+                    DialogueFrameStack(),
+                )
+                transitions = stack.push(frame)
+                for transition in transitions:
                     self._mark_run(
                         runtime,
                         run_id,
-                        event.stage,
-                        status=event.status,
-                        attrs=attrs,
+                        f"dialogue/frame_{transition.kind}",
+                        attrs=transition.as_dict(),
+                    )
+            for event in loop_result.trace_events:
+                attrs = dict(event.attrs)
+                if event.stage == "local_route_clarify":
+                    attrs.update(
+                        {
+                            "dialogue_frame": frame.as_dict() if frame else {},
+                            "dialogue_frame_stack": (
+                                self._dialogue_frames[pending_key].as_dict()
+                                if frame is not None
+                                and pending_key in self._dialogue_frames
+                                else {}
+                            ),
+                        }
+                    )
+                self._mark_run(
+                    runtime,
+                    run_id,
+                    event.stage,
+                    status=event.status,
+                    attrs=attrs,
+                )
+            answer_confidence = (
+                evaluate_local_answer_confidence(route_decision, loop_result)
+                if selected_loop.name == "local_live_context"
+                else None
+            )
+            if (
+                answer_confidence is not None
+                and answer_confidence.should_escalate_to_llm
+            ):
+                self._mark_run(
+                    runtime,
+                    run_id,
+                    "local_to_llm_escalation",
+                    attrs={
+                        "loop": selected_loop.name,
+                        "stop_reason": loop_result.stop_reason,
+                        "answer_confidence": answer_confidence.as_dict(),
+                    },
+                )
+                route_decision = replace(
+                    route_decision,
+                    requires_llm=True,
+                    next_action="answer_with_llm",
+                    route="fast",
+                    confidence=answer_confidence.score,
+                    metadata={
+                        **route_decision.metadata,
+                        "escalated_from": selected_loop.name,
+                        "answer_confidence": answer_confidence.as_dict(),
+                    },
+                )
+            else:
+                verdict = dict(loop_result.outcome_verdict)
+                if answer_confidence is not None:
+                    verdict["answer_confidence"] = answer_confidence.as_dict()
+                loop_completed_attrs: dict[str, Any] = {
+                    "loop": selected_loop.name,
+                    "outcome": loop_result.status,
+                    "step_count": loop_result.step_count,
+                    "stop_reason": loop_result.stop_reason,
+                    "continuation_reasons": list(loop_result.continuation_reasons),
+                    "outcome_verdict": verdict,
+                    "terminal_outcome": loop_result.status,
+                    "total_duration_ms": loop_result.total_duration_ms,
+                    "final_phase": loop_result.final_phase,
+                }
+                if answer_confidence is not None:
+                    loop_completed_attrs["answer_confidence"] = (
+                        answer_confidence.as_dict()
                     )
                 self._mark_run(
                     runtime,
                     run_id,
                     "loop_completed",
-                    attrs={
-                        "loop": selected_loop.name,
-                        "outcome": loop_result.status,
-                        "step_count": loop_result.step_count,
-                        "stop_reason": loop_result.stop_reason,
-                        "continuation_reasons": list(loop_result.continuation_reasons),
-                        "outcome_verdict": dict(loop_result.outcome_verdict),
-                        "terminal_outcome": loop_result.status,
-                        "total_duration_ms": loop_result.total_duration_ms,
-                        "final_phase": loop_result.final_phase,
-                    },
+                    attrs=loop_completed_attrs,
                 )
                 await self._speak(chat_log, loop_result.speech)
 
@@ -1068,13 +1136,13 @@ class LLMGatewayConversationEntity(
                     "step_count": loop_result.step_count,
                     "stop_reason": loop_result.stop_reason,
                     "continuation_reasons": list(loop_result.continuation_reasons),
-                    "outcome_verdict": dict(loop_result.outcome_verdict),
+                    "outcome_verdict": verdict,
                     "terminal_outcome": loop_result.status,
                     "total_duration_ms": loop_result.total_duration_ms,
                     "final_phase": loop_result.final_phase,
                 }
                 route_trace["terminal_outcome"] = loop_result.status
-                route_trace["outcome_verdict"] = dict(loop_result.outcome_verdict)
+                route_trace["outcome_verdict"] = verdict
 
                 return await self._async_finalize_turn(
                     user_input,
@@ -1084,32 +1152,6 @@ class LLMGatewayConversationEntity(
                     run_id,
                     turn_token,
                 )
-            self._mark_run(
-                runtime,
-                run_id,
-                "local_capability_execute",
-                status="error",
-                attrs={
-                    **route_decision.as_dict(),
-                    "reason": "executor_not_applicable",
-                    "llm_used": False,
-                },
-            )
-            await self._speak(chat_log, "这个操作我还不能本地执行，请换个说法。")
-
-            return await self._async_finalize_turn(
-                user_input,
-                chat_log,
-                started,
-                _local_route_trace(
-                    "local_action",
-                    "capability_executor",
-                    first_response,
-                    route_decision,
-                ),
-                run_id,
-                turn_token,
-            )
         if first_response.task_type in INVENTORY_TASK_TYPES:
             inventory = render_device_inventory(
                 effective_text,
