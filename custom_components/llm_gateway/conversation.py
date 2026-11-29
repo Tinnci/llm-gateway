@@ -604,6 +604,19 @@ class LLMGatewayConversationEntity(
         ):
             pass
 
+    def _registered_area_names(self) -> tuple[str, ...]:
+        """Return configured HA area names without failing on minimal test doubles."""
+        try:
+            area_reg = ar.async_get(self.hass)
+            areas = area_reg.async_list_areas()
+        except (AttributeError, KeyError, RuntimeError, TypeError):
+            return ()
+        return tuple(
+            stripped
+            for area in areas
+            if (stripped := str(getattr(area, "name", "") or "").strip())
+        )
+
     def _turn_is_stale(
         self,
         runtime: LLMGatewayRuntimeData,
@@ -1046,6 +1059,7 @@ class LLMGatewayConversationEntity(
             inventory = render_device_inventory(
                 effective_text,
                 chat_log.content,
+                known_areas=self._registered_area_names(),
             )
             if inventory:
                 self._mark_run(
@@ -1411,7 +1425,11 @@ class LLMGatewayConversationEntity(
         for subtask in multi_intent_plan.subtasks:
             decision = subtask.route_decision
             if decision.task_type in INVENTORY_TASK_TYPES:
-                inventory = render_device_inventory(subtask.text, chat_log.content)
+                inventory = render_device_inventory(
+                    subtask.text,
+                    chat_log.content,
+                    known_areas=self._registered_area_names(),
+                )
                 if inventory is None:
                     return await self._async_clarify_multi_intent(
                         user_input,

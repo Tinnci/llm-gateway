@@ -531,10 +531,22 @@ def first_response_audio_trace_attrs(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_audio_error_suppression(reason: str) -> bool:
+    """Return True only for actual playback/dispatch errors vs policy suppressions."""
+    return reason.startswith(("service_error:", "playback_unavailable"))
+
+
 def _mark_audio(turn_id: str, marker: RunMarker, event: dict[str, Any]) -> None:
+    reason = str(event.get("suppressed_reason") or "").strip()
+    if not reason:
+        status = "ok"
+    elif _is_audio_error_suppression(reason):
+        status = "error"
+    else:
+        status = "suppressed"
     marker(
         turn_id,
         "first_response_audio",
-        status="error" if event.get("suppressed_reason") else "ok",
+        status=status,
         attrs=first_response_audio_trace_attrs(event),
     )

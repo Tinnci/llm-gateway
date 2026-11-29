@@ -44,23 +44,39 @@ CONTROLLABLE_DOMAINS = {
     "script",
     "switch",
     "vacuum",
+    "water_heater",
 }
 
 DOMAIN_LABELS = {
+    "alarm_control_panel": "安防报警",
+    "assist_satellite": "语音助手终端",
     "automation": "自动化",
+    "binary_sensor": "状态传感器",
+    "button": "按钮",
+    "camera": "摄像头",
     "climate": "空调/温控",
     "cover": "窗帘/门窗",
     "fan": "风扇",
     "humidifier": "加湿器",
+    "input_boolean": "虚拟开关",
+    "input_number": "数值设置",
+    "input_select": "选项设置",
+    "lawn_mower": "割草机",
     "light": "灯",
     "lock": "门锁",
     "media_player": "媒体播放器",
+    "number": "数值调节",
+    "remote": "遥控器",
     "scene": "场景",
     "script": "脚本",
+    "select": "模式选项",
     "sensor": "传感器",
+    "siren": "警报器",
     "switch": "开关",
     "todo": "清单",
     "vacuum": "扫地机",
+    "valve": "阀门",
+    "water_heater": "热水器",
     "weather": "天气",
 }
 
@@ -72,9 +88,17 @@ DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("switch", ("开关", "模式", "童锁", "物理控制锁")),
     ("media_player", ("媒体", "播放器", "音箱", "homepod", "扬声器")),
     ("lock", ("门锁", "锁")),
+    ("water_heater", ("热水器",)),
     ("weather", ("天气",)),
     ("todo", ("清单", "购物")),
 )
+
+_ROOM_LIST_ZH_TERMS = ("房间", "区域", "屋子")
+_ROOM_LIST_EN_RE = re.compile(
+    r"\b(?:how\s+many|what|which|list)\s+(?:all\s+|the\s+)?(?:rooms?|areas?)\b",
+    re.IGNORECASE,
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 QUERY_TERMS = ("哪些", "什么", "啥", "多少", "几个", "列表", "清单", "列一下", "列出来")
 CAPABILITY_TERMS = (
@@ -175,6 +199,7 @@ class InventoryQuerySpec:
     area: str = ""
     domain: str = ""
     capability: Literal["control", "read", "any"] = "any"
+    rooms_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +216,7 @@ class _InventorySignals:
     has_location: bool
     has_state_value_query: bool
     mentions_assistant: bool
+    is_room_list_query: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,10 +311,22 @@ class ScalarStateRenderResult:
 class ExposedEntityIndex:
     """Structured index over assistant-exposed static entities."""
 
-    def __init__(self, entities: Iterable[ExposedEntity]) -> None:
+    def __init__(
+        self,
+        entities: Iterable[ExposedEntity],
+        *,
+        known_areas: Iterable[str] | None = None,
+    ) -> None:
         self.entities = tuple(_dedup_entities(list(entities)))
         self.by_area = _group_by_area(self.entities)
         self.by_domain = _group_by_domain(self.entities)
+        self._known_areas = tuple(
+            dict.fromkeys(
+                stripped
+                for area in (known_areas or ())
+                if isinstance(area, str) and (stripped := area.strip())
+            )
+        )
 
     @property
     def entity_count(self) -> int:
@@ -301,19 +339,33 @@ class ExposedEntityIndex:
         return tuple(sorted(self.by_area))
 
     @property
+    def all_areas(self) -> tuple[str, ...]:
+        """Return all known HA rooms plus any additional exposed entity areas."""
+        seen: dict[str, None] = dict.fromkeys(self._known_areas)
+        for area in sorted(self.by_area):
+            if area != "__none__":
+                seen.setdefault(area, None)
+        return tuple(seen)
+
+    @property
     def domains(self) -> tuple[str, ...]:
         """Return known domains."""
         return tuple(sorted(self.by_domain))
 
     @classmethod
-    def from_content(cls, content: list[conversation.Content]) -> ExposedEntityIndex:
+    def from_content(
+        cls,
+        content: list[conversation.Content],
+        *,
+        known_areas: Iterable[str] | None = None,
+    ) -> ExposedEntityIndex:
         """Build an index from HA chat-log static context."""
-        return cls(parse_static_devices_from_content(content))
+        return cls(parse_static_devices_from_content(content), known_areas=known_areas)
 
     def area_from_text(self, text: str) -> str:
         """Resolve an area mention from indexed areas and common area words."""
         normalized = _normalize_query_text(text)
-        for area in sorted((*self.areas, *COMMON_AREAS), key=len, reverse=True):
+        for area in sorted((*self.all_areas, *COMMON_AREAS), key=len, reverse=True):
             if area and area in normalized:
                 return area
         return ""
@@ -349,6 +401,16 @@ class ExposedEntityIndex:
         spec = classify_inventory_query(text, self)
         if spec is None:
             return None
+        if spec.rooms_only:
+            areas = self.all_areas
+            return InventoryRenderResult(
+                speech=_render_room_list_summary(text, areas),
+                spec=spec,
+                entity_count=len(self.entities),
+                areas=areas,
+                domains=(),
+                entities=(),
+            )
         if not self.entities:
             return InventoryRenderResult(
                 speech="我暂时看不到设备列表。",
@@ -392,7 +454,7 @@ def classify_inventory_query(
     if not normalized:
         return None
 
-    signals = _inventory_signals(normalized, index)
+    signals = _inventory_signals(normalized, index, raw_text=text)
     if not _is_inventory_intent(signals):
         return None
     return _spec_from_inventory_signals(signals)
@@ -401,6 +463,8 @@ def classify_inventory_query(
 def _inventory_signals(
     normalized: str,
     index: ExposedEntityIndex | None,
+    *,
+    raw_text: str = "",
 ) -> _InventorySignals:
     """Extract route signals without deciding facts or permissions."""
     area = index.area_from_text(normalized) if index else _area_from_common(normalized)
@@ -417,6 +481,20 @@ def _inventory_signals(
     has_location = bool(area) or _contains_any(normalized, LOCATION_HINTS)
     has_state_value_query = _looks_like_scalar_state_query(normalized, domain)
     mentions_assistant = "你" in normalized or "助手" in normalized
+    is_room_list_query = (
+        not area
+        and not domain
+        and not has_subject
+        and not has_control
+        and not has_state_value_query
+        and (
+            (
+                _contains_any(normalized, _ROOM_LIST_ZH_TERMS)
+                and (has_query or has_existence)
+            )
+            or bool(_ROOM_LIST_EN_RE.search(raw_text))
+        )
+    )
     return _InventorySignals(
         area=area,
         domain=domain,
@@ -428,11 +506,14 @@ def _inventory_signals(
         has_location=has_location,
         has_state_value_query=has_state_value_query,
         mentions_assistant=mentions_assistant,
+        is_room_list_query=is_room_list_query,
     )
 
 
 def _spec_from_inventory_signals(signals: _InventorySignals) -> InventoryQuerySpec:
     """Convert inventory signals into the deterministic local route."""
+    if signals.is_room_list_query:
+        return InventoryQuerySpec("area_inventory_query", rooms_only=True)
     capability: Literal["control", "read", "any"] = "any"
     if signals.has_control:
         capability = "control"
@@ -451,9 +532,11 @@ def _spec_from_inventory_signals(signals: _InventorySignals) -> InventoryQuerySp
             area=signals.area,
             capability=capability,
         )
-    if signals.has_subject and signals.has_query:
-        return InventoryQuerySpec("device_inventory_query", capability=capability)
-    if signals.has_capability and signals.mentions_assistant:
+    if (
+        not (signals.has_subject and signals.has_query)
+        and signals.has_capability
+        and signals.mentions_assistant
+    ):
         return InventoryQuerySpec("exposed_context_query", capability=capability)
     return InventoryQuerySpec("device_inventory_query", capability=capability)
 
@@ -466,18 +549,24 @@ def is_device_inventory_query(text: str) -> bool:
 def render_device_inventory_answer(
     text: str,
     content: list[conversation.Content],
+    *,
+    known_areas: Iterable[str] | None = None,
 ) -> str | None:
     """Render a short deterministic inventory answer from static context."""
-    result = render_device_inventory(text, content)
+    result = render_device_inventory(text, content, known_areas=known_areas)
     return result.speech if result else None
 
 
 def render_device_inventory(
     text: str,
     content: list[conversation.Content],
+    *,
+    known_areas: Iterable[str] | None = None,
 ) -> InventoryRenderResult | None:
     """Render inventory answer and debug metadata."""
-    return ExposedEntityIndex.from_content(content).render(text)
+    return ExposedEntityIndex.from_content(content, known_areas=known_areas).render(
+        text
+    )
 
 
 def render_scalar_state_answer(  # noqa: PLR0911
@@ -1114,6 +1203,8 @@ def _is_inventory_intent(signals: _InventorySignals) -> bool:
         signals.has_capability and signals.mentions_assistant
     ):
         return False
+    if signals.is_room_list_query:
+        return True
     if signals.has_capability and (
         signals.has_query or signals.has_subject or signals.mentions_assistant
     ):
@@ -1145,6 +1236,18 @@ def _looks_like_scalar_state_query(normalized: str, domain: str) -> bool:
     ):
         return False
     return _contains_any(normalized, SCALAR_STATE_TERMS)
+
+
+def _render_room_list_summary(text: str, areas: tuple[str, ...]) -> str:
+    if not _CJK_RE.search(text):
+        if not areas:
+            return "No rooms are configured yet."
+        noun = "room" if len(areas) == 1 else "rooms"
+        verb = "is" if len(areas) == 1 else "are"
+        return f"There {verb} {len(areas)} {noun}: {', '.join(areas)}."
+    if not areas:
+        return "目前还没有配置房间。"
+    return f"家里共有{len(areas)}个房间：{'、'.join(areas)}。"
 
 
 def _render_device_summary(entities: tuple[ExposedEntity, ...]) -> str:

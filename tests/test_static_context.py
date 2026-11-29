@@ -465,3 +465,72 @@ def test_device_state_renderer_rejects_a_different_named_target() -> None:
     assert result.answerable is False
     assert result.target_covered is False
     assert result.outcome_reason == "requested_target_missing"
+
+
+def test_render_room_list_answers_concisely_including_empty_known_areas() -> None:
+    answer = render_device_inventory_answer(
+        "家里一共有几个房间？",
+        _content(),
+        known_areas=("客厅", "厨房", "卧室", "卧室 2"),
+    )
+
+    assert answer == "家里共有4个房间：客厅、厨房、卧室、卧室 2。"
+    assert (
+        render_device_inventory_answer(
+            "家里有哪些房间？",
+            _content(),
+            known_areas=("客厅", "厨房", "卧室", "卧室 2"),
+        )
+        == "家里共有4个房间：客厅、厨房、卧室、卧室 2。"
+    )
+
+
+def test_render_english_room_list_preserves_order_and_excludes_device_dump() -> None:
+    content = [
+        conversation.SystemContent(
+            content=(
+                "Static Context:\n"
+                "- names: Bedroom Lamp\n"
+                "  domain: light\n"
+                "  areas: Bedroom\n"
+            )
+        )
+    ]
+    assert (
+        render_device_inventory_answer(
+            "How many rooms are there?",
+            content,
+            known_areas=("Living Room", "Bedroom"),
+        )
+        == "There are 2 rooms: Living Room, Bedroom."
+    )
+    assert "卧室里我能看到" in (
+        render_device_inventory_answer("卧室有哪些设备？", _content()) or ""
+    )
+    assert "我能看到这些设备：" in (
+        render_device_inventory_answer("家里有哪些设备？", _content()) or ""
+    )
+
+
+def test_render_inventory_uses_chinese_labels_for_water_heater_and_binary_sensor() -> (
+    None
+):
+    content = [
+        conversation.SystemContent(
+            content=(
+                "Static Context:\n"
+                "- names: 热水器\n"
+                "  domain: water_heater\n"
+                "- names: 卧室门磁\n"
+                "  domain: binary_sensor\n"
+                "  areas: 卧室\n"
+            )
+        )
+    ]
+    answer = render_device_inventory_answer("你能看到哪些设备？", content)
+
+    assert answer is not None
+    assert "热水器1个" in answer
+    assert "状态传感器1个" in answer
+    assert "water_heater" not in answer
+    assert "binary_sensor" not in answer

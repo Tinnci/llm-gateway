@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from custom_components.llm_gateway.feedback import VoiceFeedbackStore
 from custom_components.llm_gateway.first_response_audio import FirstResponsePlayer
+from custom_components.llm_gateway.traces import _error_summary
 
 
 def _marker(events: list[dict]):
@@ -199,6 +200,7 @@ async def test_first_response_audio_does_not_auto_interrupt_busy_player(hass) ->
 
     assert event["backend"] == "none"
     assert event["suppressed_reason"] == "playback_unavailable:missing_media_player"
+    assert events[-1]["status"] == "error"
 
 
 async def test_first_response_audio_records_suppressed_reason(hass) -> None:
@@ -220,4 +222,37 @@ async def test_first_response_audio_records_suppressed_reason(hass) -> None:
     assert event["scheduled"] is False
     assert event["played"] is False
     assert event["suppressed_reason"] == "disabled"
-    assert events[-1]["status"] == "error"
+    assert events[-1]["status"] == "suppressed"
+
+
+async def test_fast_static_query_suppression_does_not_emit_timeline_error(
+    hass,
+) -> None:
+    store = VoiceFeedbackStore()
+    timeline: list[dict] = []
+
+    def mark(
+        run_id: str,
+        stage: str,
+        *,
+        status: str = "ok",
+        attrs: dict | None = None,
+    ) -> dict:
+        item = {
+            "stage": stage,
+            "data": {"status": status, **dict(attrs or {})},
+        }
+        timeline.append(item)
+        return item
+
+    player = FirstResponsePlayer(hass, store, dict)
+    event = player.schedule(
+        turn_id="turn-static",
+        t_ms=1,
+        attrs={"spoken_hint": "", "audio_suppressed_reason": "fast_static_query"},
+        marker=mark,
+    )
+
+    assert event["suppressed_reason"] == "fast_static_query"
+    assert timeline[-1]["data"]["status"] == "suppressed"
+    assert _error_summary({}, [], {}, timeline) == []
