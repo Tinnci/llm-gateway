@@ -42,6 +42,7 @@ LocalActionKind = Literal[
     "volume_mute",
     "assistant_volume_set",
     "hvac_silent_set",
+    "roommind_control_set",
 ]
 LocalActionStatus = Literal[
     "executed",
@@ -145,6 +146,66 @@ _HVAC_BEEP_OFF_VERBS = (
     "turnoff",
     "disable",
     "stop",
+)
+
+_ROOMMIND_CONTROL_CUE_RE = re.compile(
+    r"(roommind|自动温控|智能温控|智能调温|自动调温|自动控温|智能控温|"
+    r"全局温控|全屋温控|温控开关|温控控制|智能调节|自动调节|"
+    r"smart\s*climate|auto\s*climate|climate\s*control)",
+    re.IGNORECASE,
+)
+_ROOMMIND_VACATION_RE = re.compile(
+    r"(度假模式|离家度假|vacation\s*mode)",
+    re.IGNORECASE,
+)
+_ROOMMIND_MODE_CUE_RE = re.compile(
+    r"(温控|运行模式|roommind|智能温控|自动温控|smart\s*climate)",
+    re.IGNORECASE,
+)
+_ROOMMIND_MODE_VERB_RE = re.compile(
+    r"(设为|调成|切到|切换|改成|设置|set\s*to)",
+    re.IGNORECASE,
+)
+_ROOMMIND_ENABLE_VERBS = (
+    "打开",
+    "开启",
+    "恢复",
+    "启用",
+    "继续",
+    "开一下",
+    "进入",
+    "turnon",
+    "enable",
+    "resume",
+    "start",
+)
+_ROOMMIND_DISABLE_VERBS = (
+    "关闭",
+    "关掉",
+    "关上",
+    "关了",
+    "关一下",
+    "暂停",
+    "停止",
+    "停用",
+    "禁用",
+    "退出",
+    "取消",
+    "解除",
+    "turnoff",
+    "disable",
+    "pause",
+    "stop",
+)
+_ROOMMIND_QUESTION_RE = re.compile(
+    r"(了吗|了没|开着|关着|是不是|是否|状态|怎么样|开没开|关没关|\?|？)"
+)
+_ROOMMIND_MODE_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("cool_only", ("只制冷", "制冷", "coolonly", "cool")),
+    ("heat_only", ("只制热", "制热", "heatonly", "heat")),
+    ("dry", ("除湿", "dry")),
+    ("fan_only", ("送风", "只送风", "fanonly", "fan")),
+    ("auto", ("自动模式", "自动", "auto")),
 )
 
 
@@ -259,6 +320,77 @@ def hvac_silent_candidate(text: str) -> LocalActionCandidate | None:
     )
 
 
+def _roommind_mode_from_text(raw: str, normalized: str) -> str:
+    if not (_ROOMMIND_MODE_CUE_RE.search(raw) and _ROOMMIND_MODE_VERB_RE.search(raw)):
+        return ""
+    if any(w in normalized for w in ("静音", "提示音", "蜂鸣", "silent", "beep")):
+        return ""
+    for mode_val, keywords in _ROOMMIND_MODE_MAP:
+        if any(kw in normalized for kw in keywords):
+            return mode_val
+    return ""
+
+
+def roommind_control_candidate(text: str) -> LocalActionCandidate | None:
+    """Parse global/room RoomMind control, vacation, and mode voice commands."""
+    raw = str(text or "").strip()
+    normalized = _normalize(raw)
+    if (
+        not raw
+        or not normalized
+        or _ROOMMIND_QUESTION_RE.search(raw)
+        or hvac_silent_candidate(raw) is not None
+        or unsafe_action_intent_reason(normalized)
+    ):
+        return None
+
+    has_enable = any(v in normalized for v in _ROOMMIND_ENABLE_VERBS)
+    has_disable = any(v in normalized for v in _ROOMMIND_DISABLE_VERBS)
+    area = _area_from_text(raw)
+
+    if _ROOMMIND_VACATION_RE.search(raw) and (has_enable or has_disable):
+        enabled = has_enable and not has_disable
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_control_set",
+            domain="switch",
+            target_hint=raw,
+            mute=not enabled,
+            option="vacation_on" if enabled else "vacation_off",
+            confidence=0.92,
+        )
+
+    if mode_val := _roommind_mode_from_text(raw, normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_control_set",
+            domain="select",
+            area=area,
+            target_hint=raw,
+            option=f"mode:{mode_val}",
+            confidence=0.9,
+        )
+
+    has_cue = bool(_ROOMMIND_CONTROL_CUE_RE.search(raw)) or ("温控" in normalized)
+    if (
+        not has_cue
+        or not (has_enable or has_disable)
+        or _climate_target_temperature(re.sub(r"\s+", "", raw)) is not None
+    ):
+        return None
+    enabled = has_enable and not has_disable
+    return LocalActionCandidate(
+        family="home_control",
+        action="roommind_control_set",
+        domain="switch",
+        area=area,
+        target_hint=raw,
+        mute=not enabled,
+        option="climate_control_on" if enabled else "climate_control_off",
+        confidence=0.92,
+    )
+
+
 def local_action_candidate(text: str) -> LocalActionCandidate | None:
     """Return a local low-risk action candidate, if the text is deterministic."""
     normalized = _normalize(text)
@@ -266,6 +398,8 @@ def local_action_candidate(text: str) -> LocalActionCandidate | None:
         return None
     if (silent := hvac_silent_candidate(text)) is not None:
         return silent
+    if (roommind := roommind_control_candidate(text)) is not None:
+        return roommind
     if _HIGH_RISK_RE.search(normalized):
         return None
     if "音量" in normalized or "声音" in normalized or "静音" in normalized:
@@ -296,13 +430,14 @@ async def async_try_execute_local_capability(
     candidate = local_action_candidate(text)
     if candidate is None:
         return None
-    if candidate.action == "assistant_volume_set":
-        return await _async_execute_assistant_volume(hass, candidate)
-    if candidate.action == "room_set_temperature":
-        return await _async_execute_room_temperature(hass, candidate)
-    if candidate.action == "hvac_silent_set":
-        return await _async_execute_hvac_silent(hass, candidate)
-    return await _async_execute_ha_action(hass, candidate)
+    specialized = {
+        "assistant_volume_set": _async_execute_assistant_volume,
+        "room_set_temperature": _async_execute_room_temperature,
+        "hvac_silent_set": _async_execute_hvac_silent,
+        "roommind_control_set": _async_execute_roommind_control,
+    }
+    handler = specialized.get(candidate.action, _async_execute_ha_action)
+    return await handler(hass, candidate)
 
 
 def _home_control_candidate(text: str, normalized: str) -> LocalActionCandidate | None:
@@ -690,6 +825,184 @@ async def _async_execute_global_silent_switch(
             "control_scope": "hvac_silent_global",
             "mute": bool(candidate.mute),
         },
+    )
+
+
+async def _async_toggle_roommind_switch(  # noqa: PLR0913
+    hass: HomeAssistant,
+    candidate: LocalActionCandidate,
+    *,
+    unique_id: str,
+    fallback_entity_id: str,
+    turn_on: bool,
+    on_speech: str,
+    off_speech: str,
+    unavailable_speech: str,
+    control_scope: str,
+) -> LocalCapabilityResult:
+    """Toggle a RoomMind switch looked up by stable unique_id."""
+    ent_reg = er.async_get(hass)
+    entity_id = (
+        ent_reg.async_get_entity_id("switch", "roommind", unique_id)
+        if ent_reg is not None
+        else None
+    ) or fallback_entity_id
+    state = hass.states.get(entity_id)
+    if (
+        state is None
+        or _entity_exclusion_reason(hass, state)
+        or not exposed_entities.async_should_expose(hass, "conversation", entity_id)
+    ):
+        return LocalCapabilityResult(
+            "error",
+            unavailable_speech,
+            candidate=candidate,
+            reason=f"{control_scope}_unavailable",
+        )
+    dispatch = await _async_dispatch_service(
+        hass,
+        "switch",
+        "turn_on" if turn_on else "turn_off",
+        {ATTR_ENTITY_ID: [entity_id]},
+    )
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "执行失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            matches=(_match_trace(state),),
+            reason=dispatch["error"],
+        )
+    return LocalCapabilityResult(
+        "executed",
+        on_speech if turn_on else off_speech,
+        candidate=candidate,
+        service_calls=(dispatch,),
+        matches=(_match_trace(state),),
+        action_trace={"control_scope": control_scope, "enabled": turn_on},
+    )
+
+
+async def _async_execute_roommind_mode(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Set `select.roommind_<area>_climate_mode` for one room."""
+    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    if ambiguous or len(areas) != 1:
+        return LocalCapabilityResult(
+            "clarify",
+            (
+                f"你指的是{'、'.join(a.name for a in areas)}中的哪一个？"
+                if areas
+                else "你想设置哪个房间的温控模式？"
+            ),
+            candidate=candidate,
+            reason="ambiguous_area" if areas else "room_missing",
+        )
+    area = areas[0]
+    mode_val = candidate.option.removeprefix("mode:")
+    ent_reg = er.async_get(hass)
+    entity_id = (
+        ent_reg.async_get_entity_id(
+            "select", "roommind", f"roommind_{area.id}_climate_mode"
+        )
+        if ent_reg is not None
+        else None
+    ) or f"select.roommind_{area.id}_climate_mode"
+    state = hass.states.get(entity_id)
+    if state is None or state.state in {"unavailable", "unknown"}:
+        return LocalCapabilityResult(
+            "error",
+            f"{area.name}智能温控模式当前不可用。",
+            candidate=candidate,
+            reason="roommind_climate_mode_unavailable",
+        )
+    dispatch = await _async_dispatch_service(
+        hass,
+        "select",
+        "select_option",
+        {ATTR_ENTITY_ID: [entity_id], "option": mode_val},
+    )
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "执行失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            matches=(_match_trace(state),),
+            reason=dispatch["error"],
+        )
+    mode_labels = {
+        "cool_only": "仅制冷",
+        "heat_only": "仅制热",
+        "dry": "除湿",
+        "fan_only": "仅送风",
+        "auto": "自动",
+    }
+    label = mode_labels.get(mode_val, mode_val)
+    return LocalCapabilityResult(
+        "executed",
+        f"已将{area.name}智能温控模式切换为{label}。",
+        candidate=candidate,
+        service_calls=(dispatch,),
+        matches=(_match_trace(state),),
+        action_trace={"control_scope": "roommind_climate_mode", "mode": mode_val},
+    )
+
+
+async def _async_execute_roommind_control(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Execute global/room RoomMind switch or mode actions deterministically."""
+    if candidate.option in {"vacation_on", "vacation_off"}:
+        return await _async_toggle_roommind_switch(
+            hass,
+            candidate,
+            unique_id="roommind_vacation",
+            fallback_entity_id="switch.roommind_vacation",
+            turn_on=(candidate.option == "vacation_on"),
+            on_speech="已开启全屋度假模式。",
+            off_speech="已关闭度假模式，恢复正常温控计划。",
+            unavailable_speech="全屋度假模式开关当前不可用。",
+            control_scope="roommind_vacation",
+        )
+
+    if candidate.option.startswith("mode:"):
+        return await _async_execute_roommind_mode(hass, candidate)
+
+    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    if ambiguous:
+        return LocalCapabilityResult(
+            "clarify",
+            f"你指的是{'、'.join(a.name for a in areas)}中的哪一个？",
+            candidate=candidate,
+            reason="ambiguous_area",
+        )
+    turn_on = candidate.option == "climate_control_on"
+    if len(areas) == 1:
+        area = areas[0]
+        return await _async_toggle_roommind_switch(
+            hass,
+            candidate,
+            unique_id=f"roommind_{area.id}_climate_control",
+            fallback_entity_id=f"switch.roommind_{area.id}_climate_control",
+            turn_on=turn_on,
+            on_speech=f"已开启{area.name}自动温控。",
+            off_speech=f"已暂停{area.name}自动温控。",
+            unavailable_speech=f"{area.name}自动温控开关当前不可用。",
+            control_scope="roommind_room_climate_control",
+        )
+    return await _async_toggle_roommind_switch(
+        hass,
+        candidate,
+        unique_id="roommind_climate_control",
+        fallback_entity_id="switch.roommind_climate_control",
+        turn_on=turn_on,
+        on_speech="已开启全屋自动温控。",
+        off_speech="已暂停全屋自动温控，物理空调状态保持不变。",
+        unavailable_speech="全屋自动温控开关当前不可用。",
+        control_scope="roommind_global_climate_control",
     )
 
 

@@ -10,6 +10,7 @@ from .capability_executor import (
     LocalActionCandidate,
     hvac_silent_candidate,
     local_action_candidate,
+    roommind_control_candidate,
     unsafe_action_intent_reason,
 )
 from .static_context import classify_inventory_query
@@ -151,7 +152,7 @@ _HOME_CONTROL_RE = re.compile(
 )
 _HOME_STATE_RE = re.compile(r"(多少|是不是|现在|开着吗|关着吗|锁了吗|温度|湿度|状态)")
 _DEVICE_STATE_QUESTION_RE = re.compile(
-    r"(状态|开着|关着|开没开|关没关|打开了吗|关闭了吗|开了吗|关了吗|"
+    r"(状态|开着|关着|开没开|关没关|打开了吗|关闭了吗|开启了吗|开了吗|关了吗|"
     r"是不是.{0,6}(开|关|锁)|有没有开|在运行吗|运行着吗|锁着吗|锁了吗|"
     r"是吗|是否|(?:速度|风速|档位|亮度|音量).{0,6}(?:多少|几|什么)|"
     r"(?:多少|几).{0,3}(?:档|挡))"
@@ -763,12 +764,26 @@ _HVAC_STATE_SILENT_RE = re.compile(
 )
 
 
+_ROOMMIND_STATE_VACATION_RE = re.compile(
+    r"(度假模式|离家度假|vacation\s*mode)",
+    re.IGNORECASE,
+)
+_ROOMMIND_STATE_CONTROL_RE = re.compile(
+    r"(roommind|自动温控|智能温控|智能调温|自动调温|全局温控|全屋温控|温控)",
+    re.IGNORECASE,
+)
+
+
 def _device_state_target(text: str) -> tuple[str, str] | None:
     """Return a requested device domain and spoken target for state questions."""
     if not _DEVICE_STATE_QUESTION_RE.search(text):
         return None
     if _HVAC_STATE_TARGET_RE.search(text) and _HVAC_STATE_SILENT_RE.search(text):
         return ("switch", "空调静音")
+    if _ROOMMIND_STATE_VACATION_RE.search(text):
+        return ("switch", "度假模式")
+    if _ROOMMIND_STATE_CONTROL_RE.search(text):
+        return ("switch", "自动温控" if _area_hint(text) else "全屋自动温控")
     normalized = _normalize(text)
     for domain, terms in _DEVICE_STATE_DOMAINS:
         for term in terms:
@@ -851,6 +866,9 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
 
     if (silent_candidate := hvac_silent_candidate(value)) is not None:
         return _local_home_control_route(silent_candidate)
+
+    if (rm_candidate := roommind_control_candidate(value)) is not None:
+        return _local_home_control_route(rm_candidate)
 
     if _HIGH_RISK_RE.search(value):
         return RouteDecision(
@@ -1646,8 +1664,9 @@ def _looks_like_english_weather_query(text: str) -> bool:
 
 def _area_hint(text: str) -> str:
     for area in ("卫生间", "卧室", "客厅", "餐厅", "厨房", "书房", "阳台"):
-        if area in text:
-            return area
+        if match := re.search(rf"{re.escape(area)}(?:\s*(\d+))?", text):
+            digit = match.group(1)
+            return f"{area} {digit}" if digit else area
     return ""
 
 

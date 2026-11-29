@@ -127,6 +127,9 @@ VOICE_RESPONSE_CONTRACT = """Voice response contract:
 - Use code fences only when the user explicitly asks for code.
 - Use search_web only when current external information is required or the user
   explicitly asks to search. Stable facts may be answered without web search.
+- RoomMind switches (全屋自动温控/全局温控开关, 房间自动温控, 度假模式, 空调静音)
+  toggle smart HVAC policy or beeps without directly turning physical AC units on/off;
+  target `climate.*` AC entities only when the user wants hardware power or setpoints.
 - Keep the spoken answer concise; put long details in the Home Assistant panel.
 """
 

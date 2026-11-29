@@ -718,6 +718,67 @@ def _available_data(entities: tuple[ExposedEntity, ...]) -> tuple[str, ...]:
     return tuple(_dedup_names(available))
 
 
+def _entity_matches_area(entity: ExposedEntity, area: str) -> bool:
+    """Match *area* strictly so '卧室' never folds into '卧室 2'."""
+    compact_area = re.sub(r"\s+", "", area).casefold()
+    pattern = re.compile(rf"{re.escape(compact_area)}(?!\d)")
+    labels = entity.areas or (entity.name,)
+    return any(
+        bool(pattern.search(re.sub(r"\s+", "", label).casefold())) for label in labels
+    )
+
+
+def _device_state_hints(target_hint: str) -> set[str]:
+    """Expand canonical RoomMind / silent-HVAC hints across name + aliases."""
+    silent_keys = {
+        _normalize_query_text("空调静音"),
+        _normalize_query_text("静音暖通控制"),
+    }
+    global_rm_keys = {
+        _normalize_query_text("全屋自动温控"),
+        _normalize_query_text("全局温控开关"),
+    }
+    room_rm_keys = {_normalize_query_text("自动温控")}
+    vacation_keys = {_normalize_query_text("度假模式")}
+    hints = {target_hint}
+    if target_hint in silent_keys:
+        hints.update(
+            {
+                *silent_keys,
+                _normalize_query_text("全屋空调静音"),
+                _normalize_query_text("空调静音模式"),
+                _normalize_query_text("空调提示音静音"),
+                _normalize_query_text("静音空调"),
+            }
+        )
+    elif target_hint in global_rm_keys:
+        hints.update(
+            {
+                *global_rm_keys,
+                _normalize_query_text("全局温控"),
+                _normalize_query_text("RoomMind主开关"),
+                _normalize_query_text("RoomMind温控"),
+            }
+        )
+    elif target_hint in room_rm_keys:
+        hints.update(
+            {
+                *room_rm_keys,
+                _normalize_query_text("智能温控"),
+                _normalize_query_text("温控"),
+            }
+        )
+    elif target_hint in vacation_keys:
+        hints.update(
+            {
+                *vacation_keys,
+                _normalize_query_text("离家度假模式"),
+                _normalize_query_text("全屋度假模式"),
+            }
+        )
+    return hints
+
+
 def _render_device_state_query(
     entities: tuple[ExposedEntity, ...],
     *,
@@ -734,27 +795,11 @@ def _render_device_state_query(
     candidates = tuple(entity for entity in entities if entity.domain == domain)
     if area:
         candidates = tuple(
-            entity
-            for entity in candidates
-            if area in entity.areas or area in entity.name
+            entity for entity in candidates if _entity_matches_area(entity, area)
         )
     if target_hint:
-        hints = {target_hint}
-        if target_hint in {
-            _normalize_query_text("空调静音"),
-            _normalize_query_text("静音暖通控制"),
-        }:
-            hints.update(
-                {
-                    _normalize_query_text("空调静音"),
-                    _normalize_query_text("全屋空调静音"),
-                    _normalize_query_text("空调静音模式"),
-                    _normalize_query_text("空调提示音静音"),
-                    _normalize_query_text("静音空调"),
-                    _normalize_query_text("静音暖通控制"),
-                }
-            )
-        named = tuple(
+        hints = _device_state_hints(target_hint)
+        candidates = tuple(
             entity
             for entity in candidates
             if any(
@@ -763,7 +808,10 @@ def _render_device_state_query(
                 for label in (entity.name, *entity.aliases)
             )
         )
-        candidates = named
+        if not area and len(candidates) > 1:
+            global_only = tuple(entity for entity in candidates if not entity.areas)
+            if global_only:
+                candidates = global_only
 
     label = DOMAIN_LABELS.get(domain, target_hint or "设备")
     if not candidates:
