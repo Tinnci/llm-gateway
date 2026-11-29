@@ -80,7 +80,10 @@ from .grounding import (
 from .ha_tool_names import canonical_ha_tool_name
 from .history_policy import bound_model_messages, content_to_messages
 from .policy import should_force_search_in_voice_path, validate_tool_call
-from .providers import async_chat_completion_with_fallback
+from .providers import (
+    async_chat_completion_with_fallback,
+    async_stream_chat_completion_with_fallback,
+)
 from .resolution import (
     SemanticResolutionFrame,
     resolution_frame_from_entity_resolution,
@@ -2411,6 +2414,98 @@ class LLMGatewayConversationEntity(
                     "forced_final": force_final,
                 },
             )
+            can_stream_final = getattr(chat_log, "delta_listener", None) is not None and (
+                effective_tools is None or force_final
+            )
+            if can_stream_final:
+                try:
+                    stream_result_holder: dict[str, Any] = {}
+                    sanitizer = _StreamSpeechSanitizer()
+
+                    async def _delta_gen():
+                        yield {"role": "assistant"}
+                        async for item in async_stream_chat_completion_with_fallback(
+                            session=runtime.session,
+                            primary_client=client,
+                            route=route,
+                            options=options,
+                            messages=messages,
+                            tools=None,
+                            tool_choice=None,
+                            temperature=options.get(
+                                CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+                            ),
+                            top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
+                            selector=runtime.provider_selector,
+                            processing_cue_delay_s=first_response.processing_cue_delay_s,
+                        ):
+                            if self._turn_is_stale(
+                                runtime,
+                                run_id,
+                                turn_token,
+                                reason="stale_during_stream",
+                                iteration=iteration,
+                            ):
+                                return
+                            if item.get("type") == "delta":
+                                clean = sanitizer.feed(str(item.get("content") or ""))
+                                if clean:
+                                    yield {"content": clean}
+                            elif item.get("type") == "result":
+                                stream_result_holder["result"] = item["result"]
+                        tail = sanitizer.flush()
+                        if tail:
+                            yield {"content": tail}
+
+                    async for _ in chat_log.async_add_delta_content_stream(
+                        self.entity_id, _delta_gen()
+                    ):
+                        pass
+
+                    fallback_result = stream_result_holder.get("result")
+                    if fallback_result is not None:
+                        self._mark_run(
+                            runtime,
+                            run_id,
+                            "provider_complete",
+                            attrs={
+                                "iteration": iteration,
+                                "provider": fallback_result.provider.get("name"),
+                                "fallback_used": fallback_result.provider.get(
+                                    "fallback_used"
+                                ),
+                                "attempts": len(fallback_result.attempts),
+                                "streamed": True,
+                            },
+                        )
+                        provider_runs.append(
+                            {
+                                "iteration": iteration,
+                                "provider": fallback_result.provider,
+                                "attempts": fallback_result.attempts,
+                                "streamed": True,
+                            }
+                        )
+                    return provider_runs
+                except LLMGatewayError as err:
+                    LOGGER.error("Error streaming from the gateway: %s", err)
+                    self._mark_run(
+                        runtime,
+                        run_id,
+                        "provider_error",
+                        status="error",
+                        attrs={"error": type(err).__name__, "streamed": True},
+                    )
+                    error_content = conversation.AssistantContent(
+                        agent_id=self.entity_id,
+                        content=GATEWAY_ERROR_SPEECH,
+                    )
+                    async for _tool_result in chat_log.async_add_assistant_content(
+                        error_content
+                    ):
+                        pass
+                    return provider_runs
+
             try:
                 tool_choice = (
                     "none"
@@ -2720,6 +2815,43 @@ class LLMGatewayConversationEntity(
             }
             return decision.spoken_prompt or "当前不能执行这个请求。", attrs
         return None
+
+
+class _StreamSpeechSanitizer:
+    """Incremental speech-safe sanitizer for streamed assistant tokens."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        # Hold up to 24 trailing chars if an opening '<tool_call' or '**' split is in flight
+        if "<" in self._buf and ">" not in self._buf.rsplit("<", 1)[-1]:
+            return ""
+        if self._buf.endswith(("*", "_", "`", "#")):
+            return ""
+        out = self._sanitize(self._buf)
+        self._buf = ""
+        return out
+
+    def flush(self) -> str:
+        if not self._buf:
+            return ""
+        out = self._sanitize(self._buf)
+        self._buf = ""
+        return out
+
+    @staticmethod
+    def _sanitize(text: str) -> str:
+        cleaned = text.replace("**", "").replace("__", "").replace("`", "")
+        if "#" in cleaned:
+            cleaned = "\n".join(
+                line.lstrip("# ").rstrip() if line.lstrip().startswith("#") else line
+                for line in cleaned.splitlines()
+            )
+        return cleaned
 
 
 def _route_trace(

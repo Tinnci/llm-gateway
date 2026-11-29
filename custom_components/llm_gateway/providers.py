@@ -345,6 +345,156 @@ async def async_chat_completion_with_fallback(  # noqa: PLR0913
     raise LLMGatewayConnectionError("No provider candidates available")
 
 
+def _build_candidates(
+    *,
+    session: aiohttp.ClientSession,
+    primary_client: LLMGatewayClient,
+    route: ModelRoute,
+    options: dict[str, Any],
+    selector: ProviderSelector | None,
+) -> list[ProviderCandidate]:
+    candidates: list[ProviderCandidate] = [
+        ("primary", primary_client, route),
+        *[
+            (
+                profile.name,
+                LLMGatewayClient(session, profile.base_url, profile.api_key),
+                route_for_provider(route, profile),
+            )
+            for profile in provider_profiles_from_options(options)
+        ],
+    ]
+    if selector is not None:
+        return selector.order_candidates(candidates, route.kind)
+    return candidates
+
+
+async def async_stream_chat_completion_with_fallback(  # noqa: C901, PLR0912, PLR0913
+    *,
+    session: aiohttp.ClientSession,
+    primary_client: LLMGatewayClient,
+    route: ModelRoute,
+    options: dict[str, Any],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    tool_choice: ToolChoice | None,
+    temperature: float,
+    top_p: float,
+    selector: ProviderSelector | None = None,
+    processing_cues: bool = True,
+    processing_cue_delay_s: float = PROCESSING_CUE_DELAY_S,
+):
+    """Stream content deltas across providers, failing over cleanly before the first delta."""
+    attempts: list[ProviderAttempt] = []
+    candidates = _build_candidates(
+        session=session,
+        primary_client=primary_client,
+        route=route,
+        options=options,
+        selector=selector,
+    )
+    last_error: LLMGatewayError | None = None
+    for index, (provider_name, client, candidate_route) in enumerate(candidates):
+        started = time.monotonic()
+        cue_task = (
+            asyncio.create_task(
+                _processing_cue(session, processing_cue_delay_s),
+                name="llm_gateway_processing_cue",
+            )
+            if processing_cues
+            else None
+        )
+        emitted_any = False
+        collected: list[str] = []
+        usage: dict[str, int] | None = None
+        try:
+            async for frame in client.async_stream_chat_completion(
+                model=candidate_route.model,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                extra_body=candidate_route.extra_body,
+                timeout_s=candidate_route.timeout_s,
+                max_tokens=candidate_route.max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            ):
+                ftype = frame.get("type")
+                if ftype == "delta":
+                    delta = frame.get("delta") or {}
+                    text = delta.get("content")
+                    if isinstance(text, str) and text:
+                        if not emitted_any and cue_task is not None:
+                            await _stop_processing_cue(session, cue_task)
+                            cue_task = None
+                        emitted_any = True
+                        collected.append(text)
+                        yield {"type": "delta", "content": text}
+                elif ftype == "usage" and isinstance(frame.get("usage"), dict):
+                    usage = frame["usage"]
+        except LLMGatewayError as err:
+            if cue_task is not None:
+                await _stop_processing_cue(session, cue_task)
+                cue_task = None
+            retryable = _is_retryable(err) and not emitted_any
+            error_name = type(err).__name__
+            last_error = err
+            if selector is not None:
+                selector.record_failure(
+                    provider_name,
+                    candidate_route.kind,
+                    retryable=retryable,
+                    error=error_name,
+                )
+            attempts.append(
+                ProviderAttempt(
+                    provider=provider_name,
+                    model=candidate_route.model,
+                    status="error",
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    error=error_name,
+                    retryable=retryable,
+                )
+            )
+            if not retryable or index == len(candidates) - 1:
+                raise
+            continue
+        finally:
+            if cue_task is not None:
+                await _stop_processing_cue(session, cue_task)
+
+        attempts.append(
+            ProviderAttempt(
+                provider=provider_name,
+                model=candidate_route.model,
+                status="complete",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        )
+        if selector is not None:
+            selector.record_success(provider_name, candidate_route.kind)
+        provider_info: dict[str, Any] = {
+            "name": provider_name,
+            "model": candidate_route.model,
+            "fallback_used": index > 0,
+            "fallback_reason": type(last_error).__name__ if index else "",
+        }
+        if usage:
+            provider_info["usage"] = usage
+        yield {
+            "type": "result",
+            "result": ChatFallbackResult(
+                message={"role": "assistant", "content": "".join(collected)},
+                usage=usage,
+                provider=provider_info,
+                attempts=[attempt.as_dict() for attempt in attempts],
+            ),
+        }
+        return
+
+    raise LLMGatewayConnectionError("No provider candidates available")
+
+
 def route_for_provider(route: ModelRoute, profile: ProviderProfile) -> ModelRoute:
     """Return route settings overridden by a fallback provider profile."""
     kind = route.kind

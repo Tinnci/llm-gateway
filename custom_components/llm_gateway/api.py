@@ -370,6 +370,103 @@ class LLMGatewayClient:
         except (aiohttp.ClientError, UnicodeDecodeError) as err:
             raise LLMGatewayConnectionError("Provider stream disconnected") from err
 
+    def _build_chat_payload(  # noqa: PLR0913 - shared OpenAI chat request builder
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: ToolChoice | None,
+        extra_body: dict[str, Any] | None,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        stream: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+        }
+        if stream:
+            payload["stream"] = True
+        for key, value in (extra_body or {}).items():
+            if key == "stream":
+                LOGGER.warning("Ignoring unsupported streaming extra_body option")
+                continue
+            if key in payload:
+                LOGGER.warning("Ignoring extra_body override for reserved key: %s", key)
+                continue
+            payload[key] = value
+        if tools:
+            payload["tools"] = tools
+            if tool_choice:
+                payload["tool_choice"] = tool_choice
+        return payload
+
+    async def async_stream_chat_completion(  # noqa: PLR0913
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice | None = None,
+        extra_body: dict[str, Any] | None = None,
+        timeout_s: int = TIMEOUT_CHAT,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream OpenAI-compatible SSE frames for a final spoken turn."""
+        payload = self._build_chat_payload(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            extra_body=extra_body,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stream=True,
+        )
+        timeout_s = max(1, int(timeout_s))
+        LOGGER.info(
+            "Streaming chat completion model=%s messages=%d tools=%d max_tokens=%d",
+            model,
+            len(messages),
+            len(tools or []),
+            max_tokens,
+        )
+        try:
+            async with asyncio.timeout(timeout_s):
+                async with self._session.post(
+                    f"{self._base_url}/chat/completions",
+                    headers=self._headers,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=timeout_s),
+                ) as response:
+                    if response.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                        raise LLMGatewayAuthError(
+                            f"Authentication failed ({response.status}); check the API key"
+                        )
+                    if response.status >= HTTPStatus.BAD_REQUEST:
+                        body = await response.text()
+                        if _is_quota_exhausted(body):
+                            raise LLMGatewayQuotaExhaustedError(
+                                f"Provider quota or balance exhausted ({response.status})"
+                            )
+                        raise LLMGatewayHTTPError(response.status, body)
+                    async for frame in _preview_frames(response):
+                        yield frame
+        except TimeoutError as err:
+            raise LLMGatewayConnectionError(f"Timeout contacting {self._base_url}") from err
+        except (aiohttp.ClientError, UnicodeDecodeError) as err:
+            raise LLMGatewayConnectionError(
+                f"Cannot reach {self._base_url}: {err}"
+            ) from err
+
     async def async_chat_completion(  # noqa: PLR0913 - explicit OpenAI-style kwargs
         self,
         *,
@@ -384,25 +481,17 @@ class LLMGatewayClient:
         top_p: float,
     ) -> tuple[dict[str, Any], dict[str, int] | None]:
         """Run a non-streaming chat completion; return (message, usage)."""
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-        }
-        for key, value in (extra_body or {}).items():
-            if key == "stream":
-                LOGGER.warning("Ignoring unsupported streaming extra_body option")
-                continue
-            if key in payload:
-                LOGGER.warning("Ignoring extra_body override for reserved key: %s", key)
-                continue
-            payload[key] = value
-        if tools:
-            payload["tools"] = tools
-            if tool_choice:
-                payload["tool_choice"] = tool_choice
+        payload = self._build_chat_payload(
+            model=model,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            extra_body=extra_body,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stream=False,
+        )
         LOGGER.info(
             "Chat completion model=%s messages=%d tools=%d tool_choice=%s "
             "max_tokens=%d extra_body_keys=%s",
