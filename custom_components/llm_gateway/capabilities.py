@@ -986,7 +986,11 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             matched_capability="home_control",
         )
 
-    if _VOLUME_RE.search(value):
+    if (
+        _VOLUME_RE.search(value)
+        and not routing_conf.should_escalate_to_llm
+        and not _PLANNING_RE.search(value)
+    ):
         return _volume_route(value)
 
     if (

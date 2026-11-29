@@ -10,10 +10,24 @@ if TYPE_CHECKING:
     from .capabilities import RouteDecision
     from .turn_loops import TurnLoopResult
 
-LOCAL_ROUTING_CONFIDENCE_THRESHOLD = 0.70
+
+@dataclass(frozen=True, slots=True)
+class CalibrationConfig:
+    """Tunable confidence thresholds and complexity penalties."""
+
+    local_threshold: float = 0.65
+    base_confidence: float = 0.94
+    complexity_penalty: float = 0.62
+    multi_area_penalty: float = 0.30
+    multi_domain_penalty: float = 0.28
+    low_coverage_penalty: float = 0.12
+    min_long_query_chars: int = 22
+    low_coverage_threshold: float = 0.24
+
+
+DEFAULT_CALIBRATION_CONFIG = CalibrationConfig()
+LOCAL_ROUTING_CONFIDENCE_THRESHOLD = DEFAULT_CALIBRATION_CONFIG.local_threshold
 _MULTI_ITEM_COUNT = 2
-_MIN_LONG_QUERY_CHARS = 20
-_LOW_SLOT_COVERAGE_THRESHOLD = 0.30
 
 _NORMALIZE_RE = re.compile(r"[\s《》「」『』“”\"'`·.。,:：，、_\-—!?！？]+")
 
@@ -45,7 +59,7 @@ _AREA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _DOMAIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("temperature", re.compile(r"温度|几度|多少度|冷|热")),
+    ("temperature", re.compile(r"温度|几度|多少度|冷|(?<![电加散])热(?![水泵风量])")),
     ("humidity", re.compile(r"湿度|潮湿|干燥")),
     ("air_quality", re.compile(r"空气质量|pm2\.?5|co2|tvoc|甲醛", re.IGNORECASE)),
     ("climate", re.compile(r"空调|暖气|温控|roommind", re.IGNORECASE)),
@@ -64,12 +78,17 @@ _QUERY_SLOT_RE = re.compile(
 )
 
 _COMPLEX_REASONING_RE = re.compile(
-    r"(对比|比较|相比|区别|差异|为什么|为啥|原因|建议|推荐|分析|评估|诊断|"
+    r"(对比|比较|相比|区别|差异|差多少|相差|温差|温度差|为什么|为啥|原因|建议|推荐|分析|评估|诊断|"
     r"总结|汇总|解释一下|分别|哪个更|哪一个更|更冷|更热|更干|更潮|适合|值得|"
-    r"怎么(?:设置|调|办|处理)|如果.{0,12}就|"
+    r"要做自动化|做个自动化|怎么(?:设置|配置|调|办|处理|解决)|"
+    r"还是.{1,10}(?:好|更|合适|省电)|应该.{1,12}还是|"
+    r"哪个.{0,4}(?:忘关|没关|开着|耗电)|都(?:开着|关着|打开|关闭)|"
+    r"如果.{0,16}(?:就|怎么|要)|"
     r"\b(?:compare|comparison|difference|why|reason|recommend|suggest|advice|"
     r"analyze|analyse|diagnose|summarize|explain|"
-    r"which\s+is\s+(?:better|colder|warmer|hotter|drier|more)|should\s+i)\b)",
+    r"which\s+is\s+(?:better|colder|warmer|hotter|drier|more)|"
+    r"which\s+(?:light|switch|room|ac|device)|both\s+(?:on|off)|"
+    r"how\s+(?:do\s+i|to)\s+(?:set\s+up|configure|automate)|should\s+i)\b)",
     re.IGNORECASE,
 )
 
@@ -83,6 +102,8 @@ _COMPATIBLE_DOMAIN_PAIRS = frozenset(
         frozenset({"temperature", "humidity"}),
         frozenset({"temperature", "air_quality"}),
         frozenset({"humidity", "air_quality"}),
+        frozenset({"climate", "switch"}),
+        frozenset({"media_player", "switch"}),
     }
 )
 
@@ -191,11 +212,15 @@ def _compute_slot_coverage(text: str) -> float:
 def assess_routing_confidence(
     text: str,
     *,
-    base_confidence: float = 0.92,
+    base_confidence: float | None = None,
     allow_multi_area: bool = False,
+    config: CalibrationConfig = DEFAULT_CALIBRATION_CONFIG,
 ) -> RoutingConfidence:
     """Measure pre-execution routing confidence and decide whether an LLM is needed."""
     value = str(text or "").strip()
+    effective_base = (
+        config.base_confidence if base_confidence is None else base_confidence
+    )
     distinct_areas = extract_distinct_areas(value)
     distinct_domains = extract_distinct_domains(value)
     complexity_signals = tuple(
@@ -205,37 +230,37 @@ def assess_routing_confidence(
     complexity_penalty = 0.0
     reasons: list[str] = []
     if complexity_signals:
-        complexity_penalty += 0.40
+        complexity_penalty += config.complexity_penalty
         reasons.append("complexity_signals")
     if not allow_multi_area and len(distinct_areas) >= _MULTI_ITEM_COUNT:
-        complexity_penalty += 0.25
+        complexity_penalty += config.multi_area_penalty
         reasons.append("multi_area")
     if (
         len(distinct_domains) >= _MULTI_ITEM_COUNT
         and frozenset(distinct_domains) not in _COMPATIBLE_DOMAIN_PAIRS
     ):
-        complexity_penalty += 0.20
+        complexity_penalty += config.multi_domain_penalty
         reasons.append("multi_domain")
 
     slot_coverage = _compute_slot_coverage(value)
     normalized = _NORMALIZE_RE.sub("", value.casefold())
     residual_penalty = 0.0
+    clean_single_target = (
+        bool(distinct_areas) and bool(distinct_domains) and not reasons
+    )
     if (
-        len(normalized) >= _MIN_LONG_QUERY_CHARS
-        and slot_coverage < _LOW_SLOT_COVERAGE_THRESHOLD
+        not clean_single_target
+        and len(normalized) >= config.min_long_query_chars
+        and slot_coverage < config.low_coverage_threshold
     ):
-        residual_penalty = 0.12
+        residual_penalty = config.low_coverage_penalty
         reasons.append("low_slot_coverage")
 
     score = round(
-        max(0.0, min(1.0, base_confidence - complexity_penalty - residual_penalty)),
+        max(0.0, min(1.0, effective_base - complexity_penalty - residual_penalty)),
         3,
     )
-    should_escalate = (
-        bool(complexity_signals)
-        or (not allow_multi_area and len(distinct_areas) >= _MULTI_ITEM_COUNT)
-        or score < LOCAL_ROUTING_CONFIDENCE_THRESHOLD
-    )
+    should_escalate = score < config.local_threshold
 
     recommended_route: Literal["local", "fast", "mid"] = "local"
     if should_escalate:
