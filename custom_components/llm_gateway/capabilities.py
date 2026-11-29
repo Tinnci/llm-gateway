@@ -13,7 +13,7 @@ from .capability_executor import (
     roommind_control_candidate,
     unsafe_action_intent_reason,
 )
-from .static_context import classify_inventory_query
+from .static_context import InventoryQuerySpec, classify_inventory_query
 
 TaskFamily = Literal[
     "home_control",
@@ -792,6 +792,23 @@ def _device_state_target(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _inventory_route(inventory_spec: InventoryQuerySpec) -> RouteDecision:
+    """Build a local deterministic route for an inventory/capability query."""
+    family: TaskFamily = (
+        "home_capability"
+        if inventory_spec.task_type in {"capability_query", "exposed_context_query"}
+        else "home_inventory"
+    )
+    return RouteDecision(
+        task_family=family,
+        task_type=inventory_spec.task_type,
+        confidence=0.98,
+        next_action="execute_local",
+        route="local_static_context",
+        matched_capability=family,
+    )
+
+
 def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
     """Return a structured capability route decision for one utterance."""
     value = str(text or "").strip()
@@ -871,6 +888,9 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
         return _local_home_control_route(rm_candidate)
 
     if _HIGH_RISK_RE.search(value):
+        inventory_spec = classify_inventory_query(value)
+        if inventory_spec is not None and inventory_spec.capability != "control":
+            return _inventory_route(inventory_spec)
         return RouteDecision(
             task_family="home_control",
             task_type="high_risk",
@@ -899,19 +919,7 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
 
     inventory_spec = classify_inventory_query(value)
     if inventory_spec is not None:
-        family: TaskFamily = (
-            "home_capability"
-            if inventory_spec.task_type in {"capability_query", "exposed_context_query"}
-            else "home_inventory"
-        )
-        return RouteDecision(
-            task_family=family,
-            task_type=inventory_spec.task_type,
-            confidence=0.98,
-            next_action="execute_local",
-            route="local_static_context",
-            matched_capability=family,
-        )
+        return _inventory_route(inventory_spec)
 
     if _is_location_dependent(value, normalized):
         has_location = _has_explicit_location(value)

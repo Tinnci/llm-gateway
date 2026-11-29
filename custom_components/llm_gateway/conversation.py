@@ -16,7 +16,13 @@ from homeassistant.helpers import llm
 from homeassistant.helpers.intent import IntentResponse
 from homeassistant.helpers.json import json_dumps
 from homeassistant.util import ulid
+from voluptuous_openapi import UNSUPPORTED as VOL_UNSUPPORTED
 from voluptuous_openapi import convert
+
+try:
+    import probatio
+except ImportError:  # pragma: no cover - HA < 2026.11
+    probatio = None
 
 from .api import LLMGatewayClient, LLMGatewayError, ToolChoice
 from .capabilities import (
@@ -196,16 +202,65 @@ async def async_setup_entry(
     async_add_entities([LLMGatewayConversationEntity(entry)])
 
 
+_UNSUPPORTED_TOP_LEVEL_SCHEMA_KEYS = frozenset(
+    {"oneOf", "anyOf", "allOf", "enum", "not"}
+)
+
+
+def _is_unsupported_sentinel(value: object) -> bool:
+    """Return True when a schema converter emitted an UNSUPPORTED sentinel."""
+    if value is VOL_UNSUPPORTED:
+        return True
+    if probatio is not None and value is getattr(probatio, "UNSUPPORTED", None):
+        return True
+    return type(value).__name__ == "_Unsupported"
+
+
+def _sanitize_json_schema(value: object) -> object:
+    """Recursively strip unsupported sentinel objects from tool JSON schemas."""
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_json_schema(item)
+            for key, item in value.items()
+            if not _is_unsupported_sentinel(item)
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_json_schema(item)
+            for item in value
+            if not _is_unsupported_sentinel(item)
+        ]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _format_tool(
     tool: llm.Tool, custom_serializer: Callable[[Any], Any] | None
 ) -> dict[str, Any]:
     """Convert an HA LLM tool into an OpenAI function-tool spec."""
+    if probatio is not None and hasattr(probatio, "to_openapi"):
+        schema = probatio.to_openapi(
+            tool.parameters,
+            custom_serializer=custom_serializer,
+            openapi_version="3.1.0",
+        )
+    else:
+        schema = convert(tool.parameters, custom_serializer=custom_serializer)
+    if isinstance(schema, dict) and _UNSUPPORTED_TOP_LEVEL_SCHEMA_KEYS.intersection(
+        schema
+    ):
+        schema = {
+            key: item
+            for key, item in schema.items()
+            if key not in _UNSUPPORTED_TOP_LEVEL_SCHEMA_KEYS
+        }
     return {
         "type": "function",
         "function": {
             "name": tool.name,
             "description": tool.description or "",
-            "parameters": convert(tool.parameters, custom_serializer=custom_serializer),
+            "parameters": _sanitize_json_schema(schema),
         },
     }
 

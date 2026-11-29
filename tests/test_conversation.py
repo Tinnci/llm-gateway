@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.const import ATTR_ENTITY_ID, CONF_LLM_HASS_API
@@ -17,6 +19,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
 from homeassistant.util import dt as dt_util
 
+from custom_components.llm_gateway import conversation as conv_mod
 from custom_components.llm_gateway.api import LLMGatewayConnectionError
 from custom_components.llm_gateway.const import (
     CONF_DIAGNOSTIC_TRACES,
@@ -2925,3 +2928,47 @@ async def test_converse_falls_back_to_secondary_provider_and_traces_attempts(
         "final": "已切到备用 provider。",
         "tts_cleaned": True,
     }
+
+
+def test_format_tool_strips_unsupported_sentinels_and_top_level_keys(
+    monkeypatch,
+) -> None:
+    class _Unsupported:
+        """Fake probatio _Unsupported sentinel."""
+
+    unsupported = _Unsupported()
+
+    class _FakeTool(llm.Tool):
+        name = "test_tool"
+        description = "Test HA 2026.11 schema sanitization"
+        parameters = vol.Schema({vol.Required("name"): str})
+
+        async def async_call(self, hass, tool_input, llm_context):
+            return {}
+
+    fake_probatio = SimpleNamespace(
+        UNSUPPORTED=unsupported,
+        to_openapi=lambda *_args, **_kwargs: {
+            "type": "object",
+            "anyOf": [{"type": "string"}],
+            "properties": {
+                "name": {"type": "string"},
+                "ignored": unsupported,
+                "nested": {
+                    "type": "array",
+                    "items": [unsupported, {"type": "string"}],
+                },
+            },
+            "required": ["name"],
+        },
+    )
+    monkeypatch.setattr(conv_mod, "probatio", fake_probatio)
+
+    formatted = conv_mod._format_tool(_FakeTool(), None)
+    params = formatted["function"]["parameters"]
+
+    assert "anyOf" not in params
+    assert "ignored" not in params["properties"]
+    assert params["properties"]["nested"]["items"] == [{"type": "string"}]
+    # Must serialize cleanly without TypeError in api._request
+    assert json.dumps(formatted, ensure_ascii=False)

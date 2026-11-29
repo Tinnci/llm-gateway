@@ -534,3 +534,23 @@ def test_render_inventory_uses_chinese_labels_for_water_heater_and_binary_sensor
     assert "状态传感器1个" in answer
     assert "water_heater" not in answer
     assert "binary_sensor" not in answer
+
+
+def test_high_risk_device_inventory_queries_route_locally_while_actions_confirm() -> (
+    None
+):
+    for utterance, expected_task_type in (
+        ("有哪些热水器？", "domain_inventory_query"),
+        ("有哪些门锁？", "domain_inventory_query"),
+        ("全屋有哪些设备？", "device_inventory_query"),
+    ):
+        route = decide_route(utterance)
+        assert route.route == "local_static_context", utterance
+        assert route.task_type == expected_task_type, utterance
+        assert route.requires_user_confirmation is False
+
+    for control_utterance in ("打开热水器", "打开前门门锁", "关闭全屋灯光"):
+        route = decide_route(control_utterance)
+        assert route.task_type == "high_risk", control_utterance
+        assert route.next_action == "ask_confirmation"
+        assert route.requires_user_confirmation is True
