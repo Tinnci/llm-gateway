@@ -488,7 +488,7 @@ def render_scalar_state_answer(  # noqa: PLR0911
     route_decision: RouteDecision | None = None,
 ) -> ScalarStateRenderResult | None:
     """Render deterministic scalar state answers from GetLiveContext output."""
-    if tool_result.get("success") is not True:
+    if tool_result.get("success") is False or tool_result.get("error"):
         return None
     raw_result = tool_result.get("result")
     if not isinstance(raw_result, str) or not raw_result.strip():
@@ -739,10 +739,29 @@ def _render_device_state_query(
             if area in entity.areas or area in entity.name
         )
     if target_hint:
+        hints = {target_hint}
+        if target_hint in {
+            _normalize_query_text("空调静音"),
+            _normalize_query_text("静音暖通控制"),
+        }:
+            hints.update(
+                {
+                    _normalize_query_text("空调静音"),
+                    _normalize_query_text("全屋空调静音"),
+                    _normalize_query_text("空调静音模式"),
+                    _normalize_query_text("空调提示音静音"),
+                    _normalize_query_text("静音空调"),
+                    _normalize_query_text("静音暖通控制"),
+                }
+            )
         named = tuple(
             entity
             for entity in candidates
-            if target_hint in _normalize_query_text(entity.name)
+            if any(
+                hint in _normalize_query_text(label)
+                for hint in hints
+                for label in (entity.name, *entity.aliases)
+            )
         )
         candidates = named
 
@@ -780,10 +799,11 @@ def _render_device_state_query(
             outcome_reason="ambiguous_target",
         )
     selected = candidates[0]
+    spoken_name = selected.name.split(",", 1)[0].strip() or selected.name
     available_data = _available_data((selected,))
     if selected.state in {"unknown", "unavailable"}:
         return ScalarStateRenderResult(
-            speech=f"{selected.name}当前状态不可用。",
+            speech=f"{spoken_name}当前状态不可用。",
             task_type=task_type,
             source="GetLiveContext",
             entity_count=1,
@@ -803,7 +823,7 @@ def _render_device_state_query(
     )
     if not _state_is_available(value):
         return ScalarStateRenderResult(
-            speech=f"我能看到{selected.name}的开关状态，但还没有它的{_device_attribute_label(attribute)}数据。",
+            speech=f"我能看到{spoken_name}的开关状态，但还没有它的{_device_attribute_label(attribute)}数据。",
             task_type=task_type,
             source="GetLiveContext",
             entity_count=1,
@@ -817,7 +837,7 @@ def _render_device_state_query(
             outcome_reason="requested_attribute_missing",
         )
     speech = (
-        f"{selected.name}现在{_spoken_device_state(selected)}。"
+        f"{spoken_name}现在{_spoken_device_state(selected)}。"
         if attribute == "state"
         else _render_device_attribute(selected, attribute, value)
     )

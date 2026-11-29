@@ -8,6 +8,7 @@ from typing import Literal
 
 from .capability_executor import (
     LocalActionCandidate,
+    hvac_silent_candidate,
     local_action_candidate,
     unsafe_action_intent_reason,
 )
@@ -150,7 +151,7 @@ _HOME_CONTROL_RE = re.compile(
 )
 _HOME_STATE_RE = re.compile(r"(多少|是不是|现在|开着吗|关着吗|锁了吗|温度|湿度|状态)")
 _DEVICE_STATE_QUESTION_RE = re.compile(
-    r"(状态|开着|关着|开没开|关没关|打开了吗|关闭了吗|"
+    r"(状态|开着|关着|开没开|关没关|打开了吗|关闭了吗|开了吗|关了吗|"
     r"是不是.{0,6}(开|关|锁)|有没有开|在运行吗|运行着吗|锁着吗|锁了吗|"
     r"是吗|是否|(?:速度|风速|档位|亮度|音量).{0,6}(?:多少|几|什么)|"
     r"(?:多少|几).{0,3}(?:档|挡))"
@@ -752,10 +753,22 @@ CAPABILITY_CONTRACTS: dict[str, CapabilityContract] = {
 }
 
 
+_HVAC_STATE_TARGET_RE = re.compile(
+    r"(空调|暖通|温控|air\s*conditioner|\bhvac\b|\bac\b)",
+    re.IGNORECASE,
+)
+_HVAC_STATE_SILENT_RE = re.compile(
+    r"(提示音|蜂鸣|哔哔|滴滴|声音|静音|无声|beeps?|chime|\bsilent\b|\bmute\b)",
+    re.IGNORECASE,
+)
+
+
 def _device_state_target(text: str) -> tuple[str, str] | None:
     """Return a requested device domain and spoken target for state questions."""
     if not _DEVICE_STATE_QUESTION_RE.search(text):
         return None
+    if _HVAC_STATE_TARGET_RE.search(text) and _HVAC_STATE_SILENT_RE.search(text):
+        return ("switch", "空调静音")
     normalized = _normalize(text)
     for domain, terms in _DEVICE_STATE_DOMAINS:
         for term in terms:
@@ -835,6 +848,9 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             matched_capability="home_control_guard",
             metadata={"reason": unsafe_reason},
         )
+
+    if (silent_candidate := hvac_silent_candidate(value)) is not None:
+        return _local_home_control_route(silent_candidate)
 
     if _HIGH_RISK_RE.search(value):
         return RouteDecision(

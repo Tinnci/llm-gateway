@@ -41,6 +41,7 @@ LocalActionKind = Literal[
     "volume_set",
     "volume_mute",
     "assistant_volume_set",
+    "hvac_silent_set",
 ]
 LocalActionStatus = Literal[
     "executed",
@@ -72,7 +73,7 @@ _HIGH_RISK_RE = re.compile(
 )
 _ACTION_VERBS = (
     r"(?:打开|开启|关闭|关掉|关上|调亮|调暗|设置|调到|调成|调至|设为|"
-    r"设定为|改到|改成|开|关)"
+    r"设定为|改到|改成|静音|开|关)"
 )
 _ACTION_VERB_RE = re.compile(_ACTION_VERBS)
 _NEGATED_ACTION_RE = re.compile(
@@ -81,6 +82,69 @@ _NEGATED_ACTION_RE = re.compile(
 )
 _AMBIGUOUS_ACTION_RE = re.compile(
     r"(?=.*(?:打开|开启|开))(?=.*(?:关闭|关掉|关上|关))(?=.*(?:还是|或者|或))"
+)
+
+
+_HVAC_TARGET_RE = re.compile(
+    r"(空调|暖通|温控|air\s*conditioner|\bhvac\b|\bac\b)",
+    re.IGNORECASE,
+)
+_HVAC_BEEP_CUE_RE = re.compile(
+    r"(提示音|蜂鸣|哔哔|滴滴|滴声|声音|beeps?|chime)",
+    re.IGNORECASE,
+)
+_HVAC_SILENT_CUE_RE = re.compile(
+    r"(静音|无声|\bsilent\b|\bunmute\b|\bmute\b)",
+    re.IGNORECASE,
+)
+_HVAC_SILENT_QUESTION_RE = re.compile(
+    r"(了吗|了没|开着吗|关着吗|是不是|是否|状态|怎么样|开没开|关没关|\?|？)"
+)
+_HVAC_UNMUTE_PHRASES = (
+    "取消静音",
+    "解除静音",
+    "关闭静音",
+    "退出静音",
+    "关掉静音",
+    "关了静音",
+    "关闭空调静音",
+    "关掉空调静音",
+    "关了空调静音",
+    "取消空调静音",
+    "解除空调静音",
+    "退出空调静音",
+    "关闭暖通静音",
+    "取消暖通静音",
+    "unmute",
+    "disablesilent",
+    "turnoffsilent",
+    "turnoffacsilent",
+    "turnoffhvacsilent",
+)
+_HVAC_BEEP_ON_VERBS = (
+    "打开",
+    "开启",
+    "恢复",
+    "允许",
+    "启用",
+    "开一下",
+    "turnon",
+    "enable",
+    "restore",
+)
+_HVAC_BEEP_OFF_VERBS = (
+    "关闭",
+    "关掉",
+    "关上",
+    "关了",
+    "关一下",
+    "禁用",
+    "取消",
+    "别响",
+    "不要响",
+    "turnoff",
+    "disable",
+    "stop",
 )
 
 
@@ -97,6 +161,7 @@ class LocalActionCandidate:
     target_temperature: float | None = None
     volume_level: float | None = None
     mute: bool | None = None
+    option: str = ""
     confidence: float = 0.0
 
 
@@ -136,6 +201,7 @@ class LocalCapabilityResult:
                 "target_temperature": candidate.target_temperature,
                 "volume_level": candidate.volume_level,
                 "mute": candidate.mute,
+                "option": candidate.option,
                 "confidence": candidate.confidence,
             }
             if candidate
@@ -147,14 +213,60 @@ class LocalCapabilityResult:
         }
 
 
+def hvac_silent_candidate(text: str) -> LocalActionCandidate | None:
+    """Parse HVAC/AC beep-mute and silent-policy voice commands deterministically."""
+    raw = str(text or "").strip()
+    if not raw or not _HVAC_TARGET_RE.search(raw):
+        return None
+    has_beep_cue = bool(_HVAC_BEEP_CUE_RE.search(raw))
+    has_silent_cue = bool(_HVAC_SILENT_CUE_RE.search(raw))
+    if not has_beep_cue and not has_silent_cue:
+        return None
+    if _HVAC_SILENT_QUESTION_RE.search(raw):
+        return None
+    normalized = _normalize(raw)
+    if unsafe_action_intent_reason(normalized):
+        return None
+
+    option = ""
+    mute: bool | None = None
+    if "自动化静音" in normalized or "silentautomations" in normalized:
+        option = "silent_automations"
+        mute = True
+    elif any(phrase in normalized for phrase in _HVAC_UNMUTE_PHRASES) or (
+        has_beep_cue
+        and not has_silent_cue
+        and any(v in normalized for v in _HVAC_BEEP_ON_VERBS)
+    ):
+        mute = False
+    elif has_silent_cue or (
+        has_beep_cue and any(v in normalized for v in _HVAC_BEEP_OFF_VERBS)
+    ):
+        mute = True
+    if mute is None:
+        return None
+
+    area = _area_from_text(raw)
+    return LocalActionCandidate(
+        family="home_control",
+        action="hvac_silent_set",
+        domain="select" if (area or option) else "switch",
+        area=area,
+        target_hint=raw,
+        mute=mute,
+        option=option,
+        confidence=0.92,
+    )
+
+
 def local_action_candidate(text: str) -> LocalActionCandidate | None:
     """Return a local low-risk action candidate, if the text is deterministic."""
     normalized = _normalize(text)
-    if (
-        not normalized
-        or _HIGH_RISK_RE.search(normalized)
-        or unsafe_action_intent_reason(normalized)
-    ):
+    if not normalized or unsafe_action_intent_reason(normalized):
+        return None
+    if (silent := hvac_silent_candidate(text)) is not None:
+        return silent
+    if _HIGH_RISK_RE.search(normalized):
         return None
     if "音量" in normalized or "声音" in normalized or "静音" in normalized:
         return _volume_candidate(text, normalized)
@@ -188,14 +300,16 @@ async def async_try_execute_local_capability(
         return await _async_execute_assistant_volume(hass, candidate)
     if candidate.action == "room_set_temperature":
         return await _async_execute_room_temperature(hass, candidate)
+    if candidate.action == "hvac_silent_set":
+        return await _async_execute_hvac_silent(hass, candidate)
     return await _async_execute_ha_action(hass, candidate)
 
 
 def _home_control_candidate(text: str, normalized: str) -> LocalActionCandidate | None:
     domain = _domain_from_text(normalized)
-    target_temperature = _climate_target_temperature(re.sub(r"\s+", "", text))
-    if target_temperature is not None and re.search(r"(了吗|了没|是否|是不是)", text):
+    if re.search(r"(了吗|了没|是否|是不是)", text):
         return None
+    target_temperature = _climate_target_temperature(re.sub(r"\s+", "", text))
     if (
         not domain
         and target_temperature is not None
@@ -401,6 +515,181 @@ async def _async_execute_room_temperature(
         )
     return await _async_dispatch_action(
         hass, candidate, [state], {"control_scope": "room_comfort", "area_id": area.id}
+    )
+
+
+def _find_area_beep_policy_selects(
+    hass: HomeAssistant, area_ids: set[str] | None
+) -> list[State]:
+    """Return active sibling `select.*_beep_policy` states matching *area_ids*."""
+    try:
+        ent_reg = er.async_get(hass)
+    except Exception:  # noqa: BLE001 - registry APIs differ across HA versions
+        return []
+    try:
+        dev_reg = dr.async_get(hass)
+    except Exception:  # noqa: BLE001
+        dev_reg = None
+
+    matches: list[State] = []
+    for state in hass.states.async_all("select"):
+        if state.state in {"unavailable", "unknown"}:
+            continue
+        entry = ent_reg.async_get(state.entity_id) if ent_reg is not None else None
+        if entry is not None and (
+            entry.disabled_by is not None or entry.hidden_by is not None
+        ):
+            continue
+        translation_key = getattr(entry, "translation_key", None)
+        unique_id = str(getattr(entry, "unique_id", "") or "")
+        if not (
+            translation_key == "beep_policy"
+            or unique_id.endswith("_beep_policy")
+            or state.entity_id.endswith("_beep_policy")
+        ):
+            continue
+        if area_ids is not None:
+            ent_area = getattr(entry, "area_id", None) if entry is not None else None
+            dev_id = getattr(entry, "device_id", None) if entry is not None else None
+            if not ent_area and dev_id and dev_reg is not None:
+                device = dev_reg.async_get(dev_id)
+                ent_area = (
+                    getattr(device, "area_id", None) if device is not None else None
+                )
+            if ent_area not in area_ids:
+                continue
+        matches.append(state)
+    return matches
+
+
+async def _async_execute_hvac_silent(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Toggle global RoomMind 24/7 silent HVAC mode or per-room AC beep policy."""
+    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    if ambiguous:
+        return LocalCapabilityResult(
+            "clarify",
+            f"你指的是{'、'.join(area.name for area in areas)}中的哪一个？",
+            candidate=candidate,
+            reason="ambiguous_area",
+        )
+
+    if len(areas) == 1 or candidate.option == "silent_automations":
+        return await _async_execute_hvac_beep_policy(
+            hass,
+            candidate,
+            area=areas[0] if len(areas) == 1 else None,
+        )
+    return await _async_execute_global_silent_switch(hass, candidate)
+
+
+async def _async_execute_hvac_beep_policy(
+    hass: HomeAssistant,
+    candidate: LocalActionCandidate,
+    *,
+    area: ar.AreaEntry | None,
+) -> LocalCapabilityResult:
+    """Apply a `select.*_beep_policy` option to one room or matching ACs."""
+    target_option = candidate.option or (
+        "always_silent" if candidate.mute else "always_on"
+    )
+    area_ids = {area.id} if area is not None else None
+    scope_label = area.name if area is not None else "全屋"
+    select_states = [
+        state
+        for state in _find_area_beep_policy_selects(hass, area_ids)
+        if target_option in (state.attributes.get("options") or ())
+    ]
+    if not select_states:
+        return LocalCapabilityResult(
+            "clarify",
+            f"{scope_label}空调暂不支持单独设置提示音策略。",
+            candidate=candidate,
+            reason="beep_policy_missing",
+        )
+    dispatch = await _async_dispatch_service(
+        hass,
+        "select",
+        "select_option",
+        {ATTR_ENTITY_ID: [s.entity_id for s in select_states], "option": target_option},
+    )
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "执行失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            matches=tuple(_match_trace(s) for s in select_states),
+            reason=dispatch["error"],
+        )
+    speech_by_option = {
+        "always_silent": f"已将{scope_label}空调设为全天静音。",
+        "silent_automations": f"已将{scope_label}空调设为自动化静音。",
+        "always_on": f"已将{scope_label}空调恢复提示音。",
+    }
+    return LocalCapabilityResult(
+        "executed",
+        speech_by_option.get(target_option, f"已更新{scope_label}空调提示音策略。"),
+        candidate=candidate,
+        service_calls=(dispatch,),
+        matches=tuple(_match_trace(s) for s in select_states),
+        action_trace={"control_scope": "hvac_beep_policy", "option": target_option},
+    )
+
+
+async def _async_execute_global_silent_switch(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Turn the global `switch.roommind_silent_hvac` master toggle on or off."""
+    ent_reg = er.async_get(hass)
+    entity_id = (
+        ent_reg.async_get_entity_id("switch", "roommind", "roommind_silent_hvac")
+        if ent_reg is not None
+        else None
+    ) or "switch.roommind_silent_hvac"
+    state = hass.states.get(entity_id)
+    if (
+        state is None
+        or _entity_exclusion_reason(hass, state)
+        or not exposed_entities.async_should_expose(hass, "conversation", entity_id)
+    ):
+        return LocalCapabilityResult(
+            "error",
+            "全屋空调静音开关当前不可用。",
+            candidate=candidate,
+            reason="silent_hvac_unavailable",
+        )
+    dispatch = await _async_dispatch_service(
+        hass,
+        "switch",
+        "turn_on" if candidate.mute else "turn_off",
+        {ATTR_ENTITY_ID: [entity_id]},
+    )
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "执行失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            matches=(_match_trace(state),),
+            reason=dispatch["error"],
+        )
+    speech = (
+        "已开启全屋空调静音，后续自动调温将保持静音。"
+        if candidate.mute
+        else "已关闭空调静音模式，恢复提示音。"
+    )
+    return LocalCapabilityResult(
+        "executed",
+        speech,
+        candidate=candidate,
+        service_calls=(dispatch,),
+        matches=(_match_trace(state),),
+        action_trace={
+            "control_scope": "hvac_silent_global",
+            "mute": bool(candidate.mute),
+        },
     )
 
 
