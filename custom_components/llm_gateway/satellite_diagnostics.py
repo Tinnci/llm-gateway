@@ -22,41 +22,37 @@ def satellite_diagnostic_snapshot(hass: HomeAssistant) -> dict[str, Any]:
     if isinstance(compact_checks, list):
         asr_endpoint = state.attributes.get("asr_endpoint")
         playback_interrupt = state.attributes.get("playback_interrupt")
-        return snapshot_with_first_failing_check(
-            {
-                "schema_version": state.attributes.get("schema_version"),
-                "generated_at": state.attributes.get("generated_at"),
-                "projection": "recorder_safe_compact",
-                "complete": False,
-                "summary": {
-                    "state": state.state,
-                    "check_count": state.attributes.get("check_count"),
-                    "status_counts": state.attributes.get("status_counts") or {},
-                    "non_ok_count": state.attributes.get("non_ok_count"),
-                },
-                "checks": [
-                    check for check in compact_checks if isinstance(check, dict)
-                ],
-                "asr": {
-                    "endpoint": asr_endpoint if isinstance(asr_endpoint, dict) else {}
-                },
-                "playback_interrupt": (
-                    playback_interrupt if isinstance(playback_interrupt, dict) else {}
-                ),
-                "full_snapshot_endpoint": state.attributes.get(
-                    "full_snapshot_endpoint"
-                ),
-            }
-        )
-    return snapshot_with_first_failing_check(
-        {
+        payload: dict[str, Any] = {
             "schema_version": state.attributes.get("schema_version"),
             "generated_at": state.attributes.get("generated_at"),
-            "checks": state.attributes.get("checks") or [],
-            "pipewire_graph": state.attributes.get("pipewire_graph") or {},
-            "acoustic_measurement": state.attributes.get("acoustic_measurement") or {},
+            "projection": "recorder_safe_compact",
+            "complete": False,
+            "summary": {
+                "state": state.state,
+                "check_count": state.attributes.get("check_count"),
+                "status_counts": state.attributes.get("status_counts") or {},
+                "non_ok_count": state.attributes.get("non_ok_count"),
+            },
+            "checks": [check for check in compact_checks if isinstance(check, dict)],
+            "asr": {"endpoint": asr_endpoint if isinstance(asr_endpoint, dict) else {}},
+            "playback_interrupt": (
+                playback_interrupt if isinstance(playback_interrupt, dict) else {}
+            ),
+            "full_snapshot_endpoint": state.attributes.get("full_snapshot_endpoint"),
         }
-    )
+        if state.attributes.get("api_version") is not None:
+            payload["api_version"] = state.attributes.get("api_version")
+        return snapshot_with_first_failing_check(payload)
+    fallback: dict[str, Any] = {
+        "schema_version": state.attributes.get("schema_version"),
+        "generated_at": state.attributes.get("generated_at"),
+        "checks": state.attributes.get("checks") or [],
+        "pipewire_graph": state.attributes.get("pipewire_graph") or {},
+        "acoustic_measurement": state.attributes.get("acoustic_measurement") or {},
+    }
+    if state.attributes.get("api_version") is not None:
+        fallback["api_version"] = state.attributes.get("api_version")
+    return snapshot_with_first_failing_check(fallback)
 
 
 def snapshot_with_first_failing_check(snapshot: dict[str, Any]) -> dict[str, Any]:

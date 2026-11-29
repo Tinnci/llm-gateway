@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -29,7 +30,12 @@ DEFAULT_SOFT_TIMEOUTS = {"fast": 3, "mid": 8, "deep": 30}
 HTTP_SERVER_ERROR = 500
 PROVIDER_FAILURE_THRESHOLD = 2
 PROVIDER_COOLDOWN_S = 60
-DISPLAY_AGENT_BASE_URL = "http://127.0.0.1:10710"
+DISPLAY_AGENT_BASE_URL = (
+    os.environ.get("KUKUI_AGENT_URL")
+    or os.environ.get("AGENT_BASE_URL")
+    or "http://127.0.0.1:10710"
+).rstrip("/")
+DISPLAY_AGENT_HEADERS = {"X-Kukui-Client": "llm-gateway"}
 PROCESSING_CUE_DELAY_S = 2.5
 PROCESSING_CUE_TIMEOUT_S = 0.8
 
@@ -499,6 +505,7 @@ async def _processing_cue(session: aiohttp.ClientSession, delay_s: float) -> boo
         await asyncio.sleep(max(0.0, delay_s))
         async with session.post(
             f"{DISPLAY_AGENT_BASE_URL}/voice/processing/start",
+            headers=DISPLAY_AGENT_HEADERS,
             timeout=aiohttp.ClientTimeout(total=PROCESSING_CUE_TIMEOUT_S),
         ):
             return True
@@ -528,6 +535,7 @@ async def _stop_processing_cue(
     with contextlib.suppress(TimeoutError, aiohttp.ClientError):
         async with session.post(
             f"{DISPLAY_AGENT_BASE_URL}/voice/processing/stop",
+            headers=DISPLAY_AGENT_HEADERS,
             timeout=aiohttp.ClientTimeout(total=PROCESSING_CUE_TIMEOUT_S),
         ):
             pass
