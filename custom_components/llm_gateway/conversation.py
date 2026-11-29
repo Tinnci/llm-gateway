@@ -2157,12 +2157,61 @@ class LLMGatewayConversationEntity(
             status=event_status,
             attrs=event_attrs,
         )
+        self._schedule_kukui_display_phase(
+            stage=stage,
+            display=display,
+            attrs=event_attrs,
+            run_id=run_id,
+        )
         if earcon or display:
             runtime.voice_runs.mark(
                 run_id,
                 "feedback",
                 attrs=feedback_trace_attrs(earcon, display),
             )
+
+    def _schedule_kukui_display_phase(
+        self,
+        *,
+        stage: str,
+        display: dict[str, Any] | None,
+        attrs: dict[str, Any],
+        run_id: str,
+    ) -> None:
+        """Forward semantic processing sub-phases to kukui-display-agent asynchronously."""
+        phase = ""
+        detail = ""
+        if display and str(display.get("state") or "") in {
+            "searching",
+            "executing",
+            "clarifying",
+            "confirming",
+        }:
+            phase = str(display["state"])
+        elif stage == "tool_call":
+            names = [str(n) for n in (attrs.get("names") or ()) if n]
+            if any(n.startswith("Hass") or "." in n for n in names):
+                phase = "executing"
+                detail = ",".join(names[:2])[:48]
+        if not phase:
+            return
+        if not self.hass.services.has_service("rest_command", "kukui_voice_event"):
+            return
+        payload = {
+            "source": "llm_gateway",
+            "phase": phase,
+            "status": "ok",
+            "detail": detail,
+            "turn_id": run_id,
+        }
+        self.hass.async_create_task(
+            self.hass.services.async_call(
+                "rest_command",
+                "kukui_voice_event",
+                payload,
+                blocking=False,
+            )
+        )
 
     def _final_feedback(
         self,
