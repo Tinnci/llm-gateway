@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from homeassistant.components.homeassistant import exposed_entities
@@ -15,6 +15,10 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .household_capabilities import (
+    async_execute_household_candidate,
+    parse_household_candidate,
+)
 from .resolution import (
     DeviceReference,
     SemanticResolutionFrame,
@@ -36,6 +40,23 @@ LocalActionKind = Literal[
     "brightness_down",
     "climate_set_temperature",
     "room_set_temperature",
+    "room_adjust_temperature",
+    "roommind_override_clear",
+    "roommind_override_preset",
+    "roommind_sleep_action",
+    "privacy_forget_last",
+    "privacy_clear_history",
+    "ui_go_home",
+    "household_mode_set",
+    "intercom_broadcast",
+    "timer_start",
+    "timer_cancel",
+    "timer_pause",
+    "timer_resume",
+    "timer_status",
+    "todo_add",
+    "todo_list",
+    "todo_complete",
     "volume_up",
     "volume_down",
     "volume_set",
@@ -224,6 +245,7 @@ class LocalActionCandidate:
     mute: bool | None = None
     option: str = ""
     confidence: float = 0.0
+    default_area_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,8 +353,166 @@ def _roommind_mode_from_text(raw: str, normalized: str) -> str:
     return ""
 
 
+_GLOBAL_SCOPE_RE = re.compile(
+    r"(全屋|全局|所有房间|全部房间|整个家|家里所有)", re.IGNORECASE
+)
+_ROOM_OVERRIDE_CLEAR_RE = re.compile(
+    r"(取消手动覆盖|取消温度覆盖|取消覆盖|清除覆盖|恢复自动日程|恢复温控日程|恢复日程|恢复默认温度)",
+    re.IGNORECASE,
+)
+_ROOM_SLEEP_PREWARM_RE = re.compile(r"(预热电热毯|暖被窝|预热被窝)")
+_ROOM_SLEEP_NOW_RE = re.compile(r"(准备睡觉|我要睡觉|该睡觉|去睡觉|进入睡眠模式)")
+_ROOM_SLEEP_SKIP_RE = re.compile(
+    r"(今晚别开电热毯|今晚跳过电热毯|跳过电热毯|关闭电热毯|关掉电热毯)"
+)
+_ROOM_SLEEP_CLEAR_RE = re.compile(r"(恢复睡眠计划|取消今晚睡眠|取消睡眠覆盖)")
+_ROOM_PRESET_ECO_RE = re.compile(r"(温控节能模式|开启节能温控|开启省电温控|房间节能模式)")
+_ROOM_PRESET_BOOST_RE = re.compile(r"(快速制热|快速制冷|温控速热|温控速冷|强力温控)")
+_ADJUST_UP_DELTA_RE = re.compile(
+    r"(?:调高|升高|提高|调暖|加|升|升温)\s*([0-9]+(?:\.[0-9]+)?|半|一|两|二|三)?\s*(?:度|℃|°)"
+)
+_ADJUST_DOWN_DELTA_RE = re.compile(
+    r"(?:调低|降低|调凉|调冷|减|降|降温)\s*([0-9]+(?:\.[0-9]+)?|半|一|两|二|三)?\s*(?:度|℃|°)"
+)
+_SUBJECTIVE_WARM_RE = re.compile(r"(我有点冷|有点冷|好冷|太冷了|偏冷|冷了点)")
+_SUBJECTIVE_COOL_RE = re.compile(r"(我有点热|有点热|好热|太热了|太闷|热了点)")
+_CHINESE_DELTA_WORDS = {"半": 0.5, "一": 1.0, "两": 2.0, "二": 2.0, "三": 3.0}
+_DEFAULT_VOICE_OVERRIDE_HOURS = 4.0
+_DEFAULT_ADJUST_OVERRIDE_HOURS = 3.0
+
+
+def _parse_delta_value(token: str | None, default: float = 1.0) -> float:
+    if not token:
+        return default
+    if token in _CHINESE_DELTA_WORDS:
+        return _CHINESE_DELTA_WORDS[token]
+    try:
+        val = float(token)
+        return val if 0.5 <= val <= 10.0 else default
+    except ValueError:
+        return default
+
+
+def _parse_override_duration_hours(text: str) -> tuple[float | None, bool]:
+    """Extract explicit hold duration in hours; return (hours, is_explicit)."""
+    raw = str(text or "")
+    if "半小时" in raw or "半个小时" in raw:
+        return 0.5, True
+    if m := re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:个小时|小时|hrs?|hours?|h\b)", raw, re.I):
+        return max(0.0, min(168.0, float(m.group(1)))), True
+    if "两小时" in raw or "两个小时" in raw:
+        return 2.0, True
+    if "一小时" in raw or "一个小时" in raw:
+        return 1.0, True
+    if m := re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:分钟|mins?|minutes?|m\b)", raw, re.I):
+        return max(0.1, min(168.0, round(float(m.group(1)) / 60.0, 2))), True
+    if "今晚" in raw or "整晚" in raw:
+        return 8.0, True
+    if any(w in raw for w in ("永久", "一直", "长期")):
+        return 0.0, True
+    return None, False
+
+
+def _roommind_sleep_or_override_candidate(text: str, normalized: str) -> LocalActionCandidate | None:
+    """Parse timed/relative/preset/clear RoomMind policy and sleep voice intents."""
+    raw = str(text or "").strip()
+    area = _area_from_text(raw)
+
+    if _ROOM_SLEEP_PREWARM_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_sleep_action",
+            area=area,
+            target_hint=raw,
+            option="pre_warm",
+            confidence=0.92,
+        )
+    if _ROOM_SLEEP_SKIP_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_sleep_action",
+            area=area,
+            target_hint=raw,
+            option="skip_tonight",
+            confidence=0.92,
+        )
+    if _ROOM_SLEEP_CLEAR_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_sleep_action",
+            area=area,
+            target_hint=raw,
+            option="clear",
+            confidence=0.9,
+        )
+    if _ROOM_SLEEP_NOW_RE.search(normalized) and not any(w in normalized for w in ("别", "不要", "取消")):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_sleep_action",
+            area=area,
+            target_hint=raw,
+            option="sleep_now",
+            confidence=0.9,
+        )
+    if _ROOM_OVERRIDE_CLEAR_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_override_clear",
+            domain="climate",
+            area=area,
+            target_hint=raw,
+            confidence=0.92,
+        )
+    if _ROOM_PRESET_ECO_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_override_preset",
+            domain="climate",
+            area=area,
+            target_hint=raw,
+            option="eco",
+            confidence=0.9,
+        )
+    if _ROOM_PRESET_BOOST_RE.search(normalized):
+        return LocalActionCandidate(
+            family="home_control",
+            action="roommind_override_preset",
+            domain="climate",
+            area=area,
+            target_hint=raw,
+            option="boost",
+            confidence=0.9,
+        )
+
+    if not any(w in normalized for w in ("音量", "声音", "亮度", "音箱", "电视", "灯光")):
+        delta: float | None = None
+        if m := _ADJUST_UP_DELTA_RE.search(raw):
+            delta = _parse_delta_value(m.group(1), 1.0)
+        elif m := _ADJUST_DOWN_DELTA_RE.search(raw):
+            delta = -_parse_delta_value(m.group(1), 1.0)
+        elif any(w in normalized for w in ("调高一度", "调暖一点", "暖和一点", "温度高一点", "温度调高")):
+            delta = 1.0
+        elif any(w in normalized for w in ("调低一度", "调凉一点", "凉快一点", "温度低一点", "温度调低")):
+            delta = -1.0
+        elif _SUBJECTIVE_WARM_RE.search(normalized):
+            delta = 1.0
+        elif _SUBJECTIVE_COOL_RE.search(normalized):
+            delta = -1.0
+        if delta is not None:
+            return LocalActionCandidate(
+                family="home_control",
+                action="room_adjust_temperature",
+                domain="climate",
+                area=area,
+                target_hint=raw,
+                target_temperature=delta,
+                confidence=0.9,
+            )
+    return None
+
+
 def roommind_control_candidate(text: str) -> LocalActionCandidate | None:
-    """Parse global/room RoomMind control, vacation, and mode voice commands."""
+    """Parse global/room RoomMind control, vacation, mode, sleep, and adjustment commands."""
     raw = str(text or "").strip()
     normalized = _normalize(raw)
     if (
@@ -340,9 +520,12 @@ def roommind_control_candidate(text: str) -> LocalActionCandidate | None:
         or not normalized
         or _ROOMMIND_QUESTION_RE.search(raw)
         or hvac_silent_candidate(raw) is not None
-        or unsafe_action_intent_reason(normalized)
+        or (not _ROOM_SLEEP_SKIP_RE.search(normalized) and unsafe_action_intent_reason(normalized))
     ):
         return None
+
+    if (ext := _roommind_sleep_or_override_candidate(raw, normalized)) is not None:
+        return ext
 
     has_enable = any(v in normalized for v in _ROOMMIND_ENABLE_VERBS)
     has_disable = any(v in normalized for v in _ROOMMIND_DISABLE_VERBS)
@@ -391,11 +574,21 @@ def roommind_control_candidate(text: str) -> LocalActionCandidate | None:
     )
 
 
+def household_capability_candidate(text: str) -> LocalActionCandidate | None:
+    """Return a local household fast-path candidate (todo, timer, intercom, mode, privacy)."""
+    normalized = _normalize(text)
+    if not normalized or unsafe_action_intent_reason(normalized):
+        return None
+    return parse_household_candidate(text, normalized, LocalActionCandidate)
+
+
 def local_action_candidate(text: str) -> LocalActionCandidate | None:
     """Return a local low-risk action candidate, if the text is deterministic."""
     normalized = _normalize(text)
     if not normalized or unsafe_action_intent_reason(normalized):
         return None
+    if (hh := household_capability_candidate(text)) is not None:
+        return hh
     if (silent := hvac_silent_candidate(text)) is not None:
         return silent
     if (roommind := roommind_control_candidate(text)) is not None:
@@ -412,6 +605,8 @@ def unsafe_action_intent_reason(text: str) -> str:
     normalized = _normalize(text)
     if not normalized or not _ACTION_VERB_RE.search(normalized):
         return ""
+    if _ROOM_SLEEP_SKIP_RE.search(normalized):
+        return ""
     if _NEGATED_ACTION_RE.search(normalized):
         return "negated_action"
     if _AMBIGUOUS_ACTION_RE.search(normalized):
@@ -419,20 +614,56 @@ def unsafe_action_intent_reason(text: str) -> str:
     return ""
 
 
+_HOUSEHOLD_ACTIONS = frozenset(
+    {
+        "privacy_forget_last",
+        "privacy_clear_history",
+        "ui_go_home",
+        "household_mode_set",
+        "intercom_broadcast",
+        "timer_start",
+        "timer_cancel",
+        "timer_pause",
+        "timer_resume",
+        "timer_status",
+        "todo_add",
+        "todo_list",
+        "todo_complete",
+    }
+)
+
+
 async def async_try_execute_local_capability(
     hass: HomeAssistant,
     text: str,
     route_decision: RouteDecision,
+    *,
+    default_area_id: str = "",
 ) -> LocalCapabilityResult | None:
     """Execute a local capability when the route explicitly selected one."""
-    if route_decision.task_family not in {"home_control", "volume_control"}:
+    if route_decision.task_family not in {
+        "home_control",
+        "volume_control",
+        "list_management",
+        "timer_control",
+        "intercom",
+        "household_mode",
+    }:
         return None
     candidate = local_action_candidate(text)
     if candidate is None:
         return None
+    if default_area_id and not candidate.default_area_id:
+        candidate = replace(candidate, default_area_id=default_area_id)
+    if candidate.action in _HOUSEHOLD_ACTIONS:
+        return await async_execute_household_candidate(hass, candidate, LocalCapabilityResult)
     specialized = {
         "assistant_volume_set": _async_execute_assistant_volume,
         "room_set_temperature": _async_execute_room_temperature,
+        "room_adjust_temperature": _async_execute_room_adjust_temperature,
+        "roommind_override_clear": _async_execute_roommind_override_clear,
+        "roommind_override_preset": _async_execute_roommind_override_preset,
+        "roommind_sleep_action": _async_execute_roommind_sleep_action,
         "hvac_silent_set": _async_execute_hvac_silent,
         "roommind_control_set": _async_execute_roommind_control,
     }
@@ -569,11 +800,111 @@ def _climate_target_hint(text: str, normalized: str) -> str:
     return hint or _target_hint(text) or "空调"
 
 
+def _resolve_room_areas_with_default(
+    hass: HomeAssistant,
+    text: str,
+    default_area_id: str,
+    *,
+    allow_global_cue: bool = True,
+) -> tuple[list[ar.AreaEntry], bool]:
+    """Resolve room areas from text, falling back to satellite default_area_id."""
+    areas, ambiguous = resolve_room_areas(hass, text)
+    if areas or ambiguous:
+        return areas, ambiguous
+    if allow_global_cue and _GLOBAL_SCOPE_RE.search(str(text or "")):
+        return [], False
+    if default_area_id:
+        try:
+            area = ar.async_get(hass).async_get_area(default_area_id)
+            if area is not None:
+                return [area], False
+        except Exception:  # noqa: BLE001
+            pass
+    return [], False
+
+
+def _default_area_name(hass: HomeAssistant, default_area_id: str) -> str:
+    if not default_area_id:
+        return ""
+    try:
+        area = ar.async_get(hass).async_get_area(default_area_id)
+        return area.name if area is not None and area.name else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _roommind_active_for_area(hass: HomeAssistant, area_id: str) -> bool:
+    """Return True when both global and room RoomMind control switches are on."""
+    ent_reg = er.async_get(hass)
+    global_eid = (
+        ent_reg.async_get_entity_id("switch", "roommind", "roommind_climate_control")
+        if ent_reg is not None
+        else None
+    ) or "switch.roommind_climate_control"
+    global_st = hass.states.get(global_eid)
+    if global_st is not None and global_st.state != "on":
+        return False
+    room_eid = (
+        ent_reg.async_get_entity_id("switch", "roommind", f"roommind_{area_id}_climate_control")
+        if ent_reg is not None
+        else None
+    ) or f"switch.roommind_{area_id}_climate_control"
+    room_st = hass.states.get(room_eid)
+    return room_st is not None and room_st.state == "on"
+
+
+def _roommind_explicitly_paused(hass: HomeAssistant, area_id: str) -> bool:
+    """Return True only when an existing RoomMind control switch is explicitly off."""
+    ent_reg = er.async_get(hass)
+    global_eid = (
+        ent_reg.async_get_entity_id("switch", "roommind", "roommind_climate_control")
+        if ent_reg is not None
+        else None
+    ) or "switch.roommind_climate_control"
+    global_st = hass.states.get(global_eid)
+    if global_st is not None and global_st.state == "off":
+        return True
+    room_eid = (
+        ent_reg.async_get_entity_id("switch", "roommind", f"roommind_{area_id}_climate_control")
+        if ent_reg is not None
+        else None
+    ) or f"switch.roommind_{area_id}_climate_control"
+    room_st = hass.states.get(room_eid)
+    return room_st is not None and room_st.state == "off"
+
+
+def _entity_single_area_id(hass: HomeAssistant, entity_id: str) -> str:
+    try:
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
+        entry = ent_reg.async_get(entity_id)
+        if entry is None:
+            return ""
+        if entry.area_id:
+            return entry.area_id
+        if entry.device_id:
+            device = dev_reg.async_get(entry.device_id)
+            if device and device.area_id:
+                return device.area_id
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _entity_matches_roommind_comfort(entity_id: str) -> bool:
+    return entity_id.startswith("climate.roommind_") and entity_id.endswith("_comfort")
+
+
 async def _async_execute_ha_action(
     hass: HomeAssistant, candidate: LocalActionCandidate
 ) -> LocalCapabilityResult:
     if _targets_all_entities(candidate):
         return await _async_execute_all_targets(hass, candidate)
+
+    if not candidate.area and candidate.default_area_id:
+        default_area = _default_area_name(hass, candidate.default_area_id)
+        if default_area:
+            candidate = replace(candidate, area=default_area)
 
     resolution_frame = _resolve_device_frame(hass, candidate)
     commitment = resolution_frame.commitment
@@ -608,8 +939,152 @@ async def _async_execute_ha_action(
             reason="ambiguous_target",
             action_trace=_resolution_action_trace(resolution_frame),
         )
+
+    # Policy-first RoomMind coordination when voice targets an AC inside an active RoomMind room.
+    raw_lower = str(candidate.target_hint or "").lower()
+    explicit_raw_ac = any(w in raw_lower for w in ("物理空调", "直接控制空调", "单独控制空调"))
+    if (
+        len(matches) == 1
+        and candidate.domain == "climate"
+        and not explicit_raw_ac
+        and not _entity_matches_roommind_comfort(matches[0].entity_id)
+    ):
+        target_area_id = _entity_single_area_id(hass, matches[0].entity_id) or candidate.default_area_id
+        if target_area_id and _roommind_active_for_area(hass, target_area_id):
+            if candidate.action == "climate_set_temperature":
+                return await _async_execute_room_temperature(
+                    hass,
+                    replace(
+                        candidate,
+                        action="room_set_temperature",
+                        default_area_id=target_area_id,
+                    ),
+                )
+            if candidate.action == "turn_off":
+                ent_reg = er.async_get(hass)
+                ctrl_eid = (
+                    ent_reg.async_get_entity_id("switch", "roommind", f"roommind_{target_area_id}_climate_control")
+                    if ent_reg is not None
+                    else None
+                ) or f"switch.roommind_{target_area_id}_climate_control"
+                pause_call = await _async_dispatch_service(
+                    hass, "switch", "turn_off", {ATTR_ENTITY_ID: [ctrl_eid]}
+                )
+                ac_res = await _async_dispatch_action(
+                    hass, candidate, matches, _resolution_action_trace(resolution_frame)
+                )
+                if ac_res.status == "executed":
+                    area_entry = ar.async_get(hass).async_get_area(target_area_id)
+                    area_label = area_entry.name if area_entry else candidate.area or "该房间"
+                    return LocalCapabilityResult(
+                        "executed",
+                        f"已暂停{area_label}自动温控，{ac_res.speech}",
+                        candidate=candidate,
+                        service_calls=(pause_call, *ac_res.service_calls),
+                        matches=ac_res.matches,
+                        action_trace={
+                            **ac_res.action_trace,
+                            "control_scope": "roommind_pause_and_ac_off",
+                            "paused_room": target_area_id,
+                        },
+                    )
+                return ac_res
+
     return await _async_dispatch_action(
         hass, candidate, matches, _resolution_action_trace(resolution_frame)
+    )
+
+
+async def _async_apply_room_temperature_target(
+    hass: HomeAssistant,
+    candidate: LocalActionCandidate,
+    area: ar.AreaEntry,
+    target_temp: float,
+    *,
+    default_duration_hours: float,
+) -> LocalCapabilityResult:
+    """Apply a room comfort target via roommind.set_override (or climate fallback)."""
+    ent_reg = er.async_get(hass)
+    entity_id = (
+        ent_reg.async_get_entity_id("climate", "roommind", f"roommind_{area.id}_comfort")
+        if ent_reg is not None
+        else None
+    ) or f"climate.roommind_{area.id}_comfort"
+    state = hass.states.get(entity_id)
+    if state is not None and state.state == "unavailable" and _roommind_explicitly_paused(hass, area.id):
+        return LocalCapabilityResult(
+            "error",
+            f"{area.name}的自动温控当前已暂停，你可以先说“打开{area.name}自动温控”，或直接控制空调。",
+            candidate=candidate,
+            reason="roommind_paused",
+            action_trace={"control_scope": "room_comfort", "area_id": area.id, "paused": True},
+        )
+    if (
+        state is None
+        or _entity_exclusion_reason(hass, state)
+        or not exposed_entities.async_should_expose(hass, "conversation", entity_id)
+    ):
+        return LocalCapabilityResult(
+            "error",
+            f"{area.name}的舒适温度控制当前不可用。",
+            candidate=candidate,
+            reason="room_comfort_unavailable",
+        )
+
+    dur_h, is_explicit = _parse_override_duration_hours(candidate.target_hint)
+    effective_dur = dur_h if is_explicit else default_duration_hours
+    has_set_override = (
+        getattr(hass, "services", None) is not None
+        and callable(getattr(hass.services, "has_service", None))
+        and hass.services.has_service("roommind", "set_override")
+    )
+    if has_set_override:
+        svc_data: dict[str, Any] = {
+            "area_id": area.id,
+            "override_type": "custom",
+            "temperature": target_temp,
+        }
+        if effective_dur and effective_dur > 0:
+            svc_data["duration_hours"] = effective_dur
+        dispatch = await _async_dispatch_service(hass, "roommind", "set_override", svc_data)
+        dispatch["control_scope"] = "room_comfort"
+        if dispatch["dispatch_status"] == "failed":
+            return LocalCapabilityResult(
+                "error",
+                "执行失败了，请稍后再试。",
+                candidate=candidate,
+                service_calls=(dispatch,),
+                matches=(_match_trace(state),),
+                reason=dispatch["error"],
+            )
+        new_state = hass.states.get(entity_id)
+        attrs = new_state.attributes if new_state else {}
+        suppressed = bool(attrs.get("override_suppressed"))
+        temp_str = _format_temperature(target_temp)
+        dur_suffix = (
+            f"，持续{_format_temperature(effective_dur)}小时"
+            if effective_dur and effective_dur > 0
+            else "（长期保持）"
+        )
+        away_suffix = "当前离家策略仍优先。" if suppressed else ""
+        return LocalCapabilityResult(
+            "executed",
+            f"已将{area.name}舒适目标设为{temp_str}度{dur_suffix}。{away_suffix}",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            matches=(_match_trace(state),),
+            action_trace={
+                "control_scope": "room_comfort",
+                "area_id": area.id,
+                "duration_hours": effective_dur,
+            },
+        )
+
+    return await _async_dispatch_action(
+        hass,
+        replace(candidate, action="room_set_temperature", target_temperature=target_temp),
+        [state],
+        {"control_scope": "room_comfort", "area_id": area.id},
     )
 
 
@@ -617,7 +1092,9 @@ async def _async_execute_room_temperature(
     hass: HomeAssistant, candidate: LocalActionCandidate
 ) -> LocalCapabilityResult:
     """Change the existing room policy; the RoomMind Control Cycle owns actuation."""
-    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
     if ambiguous or len(areas) != 1:
         return LocalCapabilityResult(
             "clarify",
@@ -632,24 +1109,189 @@ async def _async_execute_room_temperature(
                 ],
             },
         )
-    area = areas[0]
-    entity_id = er.async_get(hass).async_get_entity_id(
-        "climate", "roommind", f"roommind_{area.id}_comfort"
+    assert candidate.target_temperature is not None
+    return await _async_apply_room_temperature_target(
+        hass,
+        candidate,
+        areas[0],
+        float(candidate.target_temperature),
+        default_duration_hours=_DEFAULT_VOICE_OVERRIDE_HOURS,
     )
-    state = hass.states.get(entity_id) if entity_id else None
-    if (
-        state is None
-        or _entity_exclusion_reason(hass, state)
-        or not exposed_entities.async_should_expose(hass, "conversation", entity_id)
-    ):
+
+
+async def _async_execute_room_adjust_temperature(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Adjust room comfort setpoint up or down relative to current target/reading."""
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
+    if ambiguous or len(areas) != 1:
+        return LocalCapabilityResult(
+            "clarify",
+            "你想调整哪个房间的温度？",
+            candidate=candidate,
+            reason="ambiguous_target" if areas else "room_missing",
+        )
+    area = areas[0]
+    ent_reg = er.async_get(hass)
+    entity_id = (
+        ent_reg.async_get_entity_id("climate", "roommind", f"roommind_{area.id}_comfort")
+        if ent_reg is not None
+        else None
+    ) or f"climate.roommind_{area.id}_comfort"
+    state = hass.states.get(entity_id)
+    base = 23.0
+    if state is not None:
+        attrs = state.attributes
+        for k in ("temperature", "current_temperature"):
+            val = attrs.get(k)
+            if isinstance(val, int | float) and not isinstance(val, bool):
+                base = float(val)
+                break
+    delta = float(candidate.target_temperature or 0.0)
+    new_target = max(16.0, min(30.0, round((base + delta) * 2.0) / 2.0))
+    return await _async_apply_room_temperature_target(
+        hass,
+        candidate,
+        area,
+        new_target,
+        default_duration_hours=_DEFAULT_ADJUST_OVERRIDE_HOURS,
+    )
+
+
+async def _async_execute_roommind_override_clear(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Clear active override and return room to its automatic RoomMind schedule."""
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
+    if ambiguous or len(areas) != 1:
+        return LocalCapabilityResult(
+            "clarify",
+            "你想恢复哪个房间的自动温控日程？",
+            candidate=candidate,
+            reason="ambiguous_area" if areas else "room_missing",
+        )
+    area = areas[0]
+    if hass.services.has_service("roommind", "clear_override"):
+        dispatch = await _async_dispatch_service(
+            hass, "roommind", "clear_override", {"area_id": area.id}
+        )
+    else:
+        ent_reg = er.async_get(hass)
+        entity_id = (
+            ent_reg.async_get_entity_id("climate", "roommind", f"roommind_{area.id}_comfort")
+            if ent_reg is not None
+            else None
+        ) or f"climate.roommind_{area.id}_comfort"
+        dispatch = await _async_dispatch_service(
+            hass, "climate", "set_preset_mode", {ATTR_ENTITY_ID: [entity_id], "preset_mode": "schedule"}
+        )
+    if dispatch["dispatch_status"] == "failed":
         return LocalCapabilityResult(
             "error",
-            f"{area.name}的舒适温度控制当前不可用。",
+            "取消覆盖失败了，请稍后再试。",
             candidate=candidate,
-            reason="room_comfort_unavailable",
+            service_calls=(dispatch,),
+            reason=dispatch["error"],
         )
-    return await _async_dispatch_action(
-        hass, candidate, [state], {"control_scope": "room_comfort", "area_id": area.id}
+    return LocalCapabilityResult(
+        "executed",
+        f"已取消{area.name}的手动温度覆盖，恢复自动温控日程。",
+        candidate=candidate,
+        service_calls=(dispatch,),
+        action_trace={"control_scope": "roommind_clear_override", "area_id": area.id},
+    )
+
+
+async def _async_execute_roommind_override_preset(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Apply RoomMind eco or boost preset override."""
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
+    if ambiguous or len(areas) != 1:
+        return LocalCapabilityResult(
+            "clarify",
+            "你想切换哪个房间的温控预设？",
+            candidate=candidate,
+            reason="ambiguous_area" if areas else "room_missing",
+        )
+    area = areas[0]
+    preset = candidate.option if candidate.option in ("eco", "boost") else "eco"
+    dur_h, is_explicit = _parse_override_duration_hours(candidate.target_hint)
+    effective_dur = dur_h if is_explicit else _DEFAULT_VOICE_OVERRIDE_HOURS
+    svc_data: dict[str, Any] = {"area_id": area.id, "override_type": preset}
+    if effective_dur and effective_dur > 0:
+        svc_data["duration_hours"] = effective_dur
+    dispatch = await _async_dispatch_service(hass, "roommind", "set_override", svc_data)
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "设置温控预设失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            reason=dispatch["error"],
+        )
+    label = "节能温控" if preset == "eco" else "舒适速调"
+    return LocalCapabilityResult(
+        "executed",
+        f"已将{area.name}切换为{label}模式。",
+        candidate=candidate,
+        service_calls=(dispatch,),
+        action_trace={"control_scope": "roommind_preset_override", "area_id": area.id, "preset": preset},
+    )
+
+
+async def _async_execute_roommind_sleep_action(
+    hass: HomeAssistant, candidate: LocalActionCandidate
+) -> LocalCapabilityResult:
+    """Execute RoomMind sleep phase / heated-blanket voice actions."""
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
+    if ambiguous or len(areas) != 1:
+        return LocalCapabilityResult(
+            "clarify",
+            "你想操作哪个房间的睡眠或电热毯设置？",
+            candidate=candidate,
+            reason="ambiguous_area" if areas else "room_missing",
+        )
+    area = areas[0]
+    action = candidate.option or "pre_warm"
+    if not hass.services.has_service("roommind", "sleep_action"):
+        return LocalCapabilityResult(
+            "error",
+            "房间睡眠联动服务尚未启用。",
+            candidate=candidate,
+            reason="sleep_action_service_missing",
+        )
+    dispatch = await _async_dispatch_service(
+        hass, "roommind", "sleep_action", {"area_id": area.id, "action": action}
+    )
+    if dispatch["dispatch_status"] == "failed":
+        return LocalCapabilityResult(
+            "error",
+            "执行睡眠设置失败了，请稍后再试。",
+            candidate=candidate,
+            service_calls=(dispatch,),
+            reason=dispatch["error"],
+        )
+    speech_map = {
+        "pre_warm": f"已为{area.name}开启被窝预热。",
+        "sleep_now": f"好的，已将{area.name}切换到睡眠温控模式，祝你晚安。",
+        "skip_tonight": f"好的，今晚将跳过{area.name}的电热毯加热。",
+        "clear": f"已恢复{area.name}的默认睡眠温控计划。",
+    }
+    return LocalCapabilityResult(
+        "executed",
+        speech_map.get(action, f"已更新{area.name}睡眠设置。"),
+        candidate=candidate,
+        service_calls=(dispatch,),
+        action_trace={"control_scope": "roommind_sleep_action", "area_id": area.id, "sleep_action": action},
     )
 
 
@@ -888,7 +1530,9 @@ async def _async_execute_roommind_mode(
     hass: HomeAssistant, candidate: LocalActionCandidate
 ) -> LocalCapabilityResult:
     """Set `select.roommind_<area>_climate_mode` for one room."""
-    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    areas, ambiguous = _resolve_room_areas_with_default(
+        hass, candidate.target_hint, candidate.default_area_id, allow_global_cue=False
+    )
     if ambiguous or len(areas) != 1:
         return LocalCapabilityResult(
             "clarify",
@@ -971,7 +1615,15 @@ async def _async_execute_roommind_control(
     if candidate.option.startswith("mode:"):
         return await _async_execute_roommind_mode(hass, candidate)
 
-    areas, ambiguous = resolve_room_areas(hass, candidate.target_hint)
+    raw_hint = str(candidate.target_hint or "")
+    explicit_global = bool(_GLOBAL_SCOPE_RE.search(raw_hint) or "roommind" in raw_hint.lower())
+    areas, ambiguous = (
+        resolve_room_areas(hass, raw_hint)
+        if explicit_global
+        else _resolve_room_areas_with_default(
+            hass, raw_hint, candidate.default_area_id, allow_global_cue=True
+        )
+    )
     if ambiguous:
         return LocalCapabilityResult(
             "clarify",

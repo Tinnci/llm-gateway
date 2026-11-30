@@ -92,10 +92,12 @@ def available_search_tools(options: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def mark_external_tool_calls(calls: list[llm.ToolInput]) -> list[llm.ToolInput]:
-    """Mark locally handled tool calls as external to Home Assistant."""
+    """Mark all gateway-native tools as external to Home Assistant."""
+    from .tools_registry import find_external_tool
+
     marked: list[llm.ToolInput] = []
     for call in calls:
-        if call.tool_name == SEARCH_TOOL_NAME:
+        if call.tool_name == SEARCH_TOOL_NAME or find_external_tool(call.tool_name) is not None:
             marked.append(
                 llm.ToolInput(
                     id=call.id,

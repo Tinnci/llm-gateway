@@ -12,6 +12,7 @@ from .api import LLMGatewayClient
 from .const import CONF_BASE_URL, DEFAULT_BASE_URL, DOMAIN
 from .feedback import VoiceFeedbackStore
 from .first_response_audio import FirstResponsePlayer
+from .household_mode import HouseholdModeManager
 from .memory import VoiceMemory
 from .panel import async_setup_panel
 from .providers import ProviderSelector
@@ -48,7 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -
     # Local history and fallback routing remain available during provider outages.
     memory = VoiceMemory(hass, entry.entry_id)
     await memory.async_load()
-    trace_store = TraceStore(hass, entry.entry_id)
+    trace_store = TraceStore(hass, entry.entry_id, save_delay_s=15.0)
     await trace_store.async_load()
     feedback = VoiceFeedbackStore()
     first_response_player = FirstResponsePlayer(hass, feedback, lambda: entry.options)
@@ -71,6 +72,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -
             provider_selector,
         ),
     )
+    household_mode = HouseholdModeManager(
+        hass, entry.runtime_data, entry_id=entry.entry_id
+    )
+    await household_mode.async_load()
+    entry.runtime_data.household_mode = household_mode
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
@@ -78,6 +84,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -
 
 async def async_unload_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -> bool:
     """Unload a config entry."""
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is not None and hasattr(runtime, "trace_store"):
+        await runtime.trace_store.async_flush()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 

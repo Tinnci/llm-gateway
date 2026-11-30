@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
-import json
-import zlib
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+import hashlib
+import json
 from typing import TYPE_CHECKING, Any
+import zlib
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import ulid
@@ -24,7 +26,7 @@ from .const import (
     RECOMMENDED_TRACE_RETENTION_HOURS,
 )
 from .ha_tool_names import canonical_ha_tool_name
-from .observability import RunQuery, query_runs
+from .observability import RunQuery, _interaction_facts, query_runs
 from .satellite_diagnostics import (
     SATELLITE_DIAGNOSTIC_SNAPSHOT_ENTITY_ID,
     satellite_diagnostic_snapshot,
@@ -38,6 +40,7 @@ SUMMARY_TEXT_LIMIT = 1200
 RAW_TEXT_LIMIT = 12000
 EXTERNAL_EVENT_CORRELATION_WINDOW_SECONDS = 30
 TRACE_ENCODING = "json+zlib+base64"
+TRACE_STORAGE_FORMAT = 2
 TRACE_BYTES_BUDGET = 8 * 1024 * 1024
 """Approximate total storage ceiling for in-memory trace records.
 
@@ -78,20 +81,93 @@ class TraceTurn:
 class TraceStore:
     """Persistent, bounded diagnostic traces for admin debugging."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry_id: str,
+        *,
+        save_delay_s: float = 0.0,
+    ) -> None:
         self._hass = hass
         self._store: Store[dict[str, Any]] = Store(
             hass, 1, f"{DOMAIN}.{entry_id}.traces"
         )
+        self._save_delay_s = max(0.0, float(save_delay_s))
         self._records: list[dict[str, Any]] = []
+        self._shared_checks: dict[str, list[dict[str, Any]]] = {}
+        self._dirty = False
+
+    def _serialized_payload(self) -> dict[str, Any]:
+        return {
+            "storage_format": TRACE_STORAGE_FORMAT,
+            "shared_checks": self._shared_checks,
+            "records": self._records,
+        }
+
+    def _gc_shared_checks(self) -> None:
+        referenced = {
+            str(ref)
+            for rec in self._records
+            if (ref := rec.get("diagnostic_checks_ref"))
+        }
+        if referenced:
+            self._shared_checks = {
+                k: v for k, v in self._shared_checks.items() if k in referenced
+            }
+        else:
+            self._shared_checks = {}
+
+    async def _async_schedule_save(self) -> None:
+        if self._save_delay_s > 0:
+            self._dirty = True
+            self._store.async_delay_save(self._serialized_payload, self._save_delay_s)
+            return
+        self._dirty = False
+        await self._store.async_save(self._serialized_payload())
+
+    async def async_flush(self) -> None:
+        """Persist any debounced pending trace updates immediately."""
+        if not self._dirty:
+            return
+        self._dirty = False
+        await self._store.async_save(self._serialized_payload())
 
     async def async_load(self) -> None:
-        """Load compressed traces from storage."""
+        """Load compressed traces from storage, migrating legacy v1 records in-place."""
         data = await self._store.async_load() or {}
-        records = data.get("records") if isinstance(data, dict) else []
+        if not isinstance(data, dict):
+            data = {}
+        shared = data.get("shared_checks")
+        self._shared_checks = (
+            {
+                str(k): v
+                for k, v in shared.items()
+                if isinstance(k, str) and isinstance(v, list)
+            }
+            if isinstance(shared, dict)
+            else {}
+        )
+        records = data.get("records")
         if not isinstance(records, list):
             records = []
-        self._records = [record for record in records if isinstance(record, dict)]
+
+        migrated = False
+        loaded: list[dict[str, Any]] = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if "detail_blob" not in record and (
+                "timeline" in record or "event_stream" in record
+            ):
+                loaded.append(_compact_record(record, self._shared_checks))
+                migrated = True
+            else:
+                loaded.append(record)
+        self._records = loaded
+        if migrated:
+            self._gc_shared_checks()
+            self._dirty = False
+            await self._store.async_save(self._serialized_payload())
 
     async def async_record_turn(
         self,
@@ -236,15 +312,42 @@ class TraceStore:
         if options.get(CONF_TRACE_INCLUDE_RAW_MESSAGES):
             record["raw_payload"] = _compress_payload(turn.raw_payload)
 
-        self._records.insert(0, record)
+        include_external = turn.lineage.get("mode") != "dry_run"
+        compact = _compact_record(
+            record,
+            self._shared_checks,
+            include_external_evidence=include_external,
+        )
+        self._records.insert(0, compact)
         self._prune(options)
-        await self._store.async_save({"records": self._records})
+        await self._async_schedule_save()
+
+    async def async_forget_last(self, conversation_id: str | None = None) -> bool:
+        """Delete the newest trace record (optionally scoped to conversation_id)."""
+        if not self._records:
+            return False
+        idx = 0
+        if conversation_id:
+            match = next(
+                (i for i, rec in enumerate(self._records) if rec.get("conversation_id") == conversation_id),
+                None,
+            )
+            if match is None:
+                return False
+            idx = match
+        self._records.pop(idx)
+        self._gc_shared_checks()
+        self._dirty = False
+        await self._store.async_save(self._serialized_payload())
+        return True
 
     def snapshot(self, *, include_raw: bool = True) -> dict[str, Any]:
         """Return traces for the Voice Harness panel."""
         return {
             "records": [
-                _record_for_panel(record, include_raw=include_raw)
+                _record_for_panel(
+                    record, include_raw=include_raw, shared_checks=self._shared_checks
+                )
                 for record in self._records
             ],
             "storage": self.storage_status(),
@@ -254,17 +357,26 @@ class TraceStore:
         """Return aggregate trace storage metadata without projecting records."""
         return {
             "encoding": TRACE_ENCODING,
+            "storage_format": TRACE_STORAGE_FORMAT,
             "records": len(self._records),
             "compressed_bytes": sum(
                 int((record.get("raw_payload") or {}).get("compressed_bytes") or 0)
                 for record in self._records
             ),
+            "detail_compressed_bytes": sum(
+                int((record.get("detail_blob") or {}).get("compressed_bytes") or 0)
+                for record in self._records
+            ),
+            "shared_checks_count": len(self._shared_checks),
+            "stored_bytes": _record_bytes(self._serialized_payload()),
         }
 
     def list_runs(self, *, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent runs without raw payloads."""
         return [
-            _record_for_panel(record, include_raw=False)
+            _record_for_panel(
+                record, include_raw=False, shared_checks=self._shared_checks
+            )
             for record in self._records[: max(1, limit)]
         ]
 
@@ -278,7 +390,11 @@ class TraceStore:
         """Return one run detail by trace/run id."""
         for record in self._records:
             if record.get("id") == run_id or record.get("run_id") == run_id:
-                return _record_for_panel(record, include_raw=include_raw)
+                return _record_for_panel(
+                    record,
+                    include_raw=include_raw,
+                    shared_checks=self._shared_checks,
+                )
         return None
 
     def _prune(self, options: dict[str, Any]) -> None:
@@ -309,6 +425,118 @@ class TraceStore:
                 break
             bounded.append(record)
         self._records = bounded
+        self._gc_shared_checks()
+
+
+def _checks_ref_and_store(
+    checks: list[dict[str, Any]],
+    shared_checks: dict[str, list[dict[str, Any]]],
+) -> str:
+    """Content-address diagnostic check arrays so repeated snapshots store once."""
+    canonical = json.dumps(
+        checks, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    ref = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
+    if ref not in shared_checks:
+        shared_checks[ref] = deepcopy(checks)
+    return ref
+
+
+def _compress_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    """Compress already-sanitized trace detail fields with zlib + base64."""
+    raw = json.dumps(
+        detail, ensure_ascii=False, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    compressed = zlib.compress(raw, level=6)
+    return {
+        "encoding": TRACE_ENCODING,
+        "data": base64.b64encode(compressed).decode("ascii"),
+        "uncompressed_bytes": len(raw),
+        "compressed_bytes": len(compressed),
+    }
+
+
+def _compact_record(
+    full_record: dict[str, Any],
+    shared_checks: dict[str, list[dict[str, Any]]],
+    *,
+    include_external_evidence: bool | None = None,
+) -> dict[str, Any]:
+    """Strip recomputable fields, deduplicate checks, and compress detail payload."""
+    diag_raw = full_record.get("diagnostic_snapshot")
+    checks_ref = ""
+    diag_compact: dict[str, Any] | None = None
+    if isinstance(diag_raw, dict):
+        diag_compact = {k: v for k, v in diag_raw.items() if k != "checks"}
+        checks = diag_raw.get("checks")
+        if isinstance(checks, list) and checks:
+            checks_ref = _checks_ref_and_store(checks, shared_checks)
+            diag_compact["checks_ref"] = checks_ref
+
+    lineage = full_record.get("lineage")
+    if include_external_evidence is None:
+        include_external = not (
+            isinstance(lineage, dict) and lineage.get("mode") == "dry_run"
+        )
+    else:
+        include_external = bool(include_external_evidence)
+
+    detail_payload: dict[str, Any] = {
+        "include_external_evidence": include_external,
+    }
+    for key in (
+        "timeline",
+        "lineage",
+        "proposed_actions",
+        "input",
+        "first_response_decision",
+        "first_response_text",
+        "first_response_audio",
+        "speech",
+        "tools",
+        "grounding",
+        "verifier_mode",
+        "debug_flags",
+        "search_gate",
+        "search_debug",
+        "weather_context_path",
+        "audio_graph",
+        "earcons",
+        "aec_diagnostics",
+        "actions",
+        "display_status",
+    ):
+        if key in full_record:
+            detail_payload[key] = full_record[key]
+    if diag_compact is not None:
+        detail_payload["diagnostic_snapshot"] = diag_compact
+
+    interaction = full_record.get("interaction")
+    if not isinstance(interaction, dict):
+        interaction = _interaction_facts(full_record)
+
+    return {
+        "schema_version": full_record.get("schema_version", 1),
+        "storage_format": TRACE_STORAGE_FORMAT,
+        "id": full_record.get("id"),
+        "run_id": full_record.get("run_id"),
+        "created_at": full_record.get("created_at"),
+        "conversation_id": full_record.get("conversation_id", ""),
+        "user_text": full_record.get("user_text", ""),
+        "assistant_text": full_record.get("assistant_text", ""),
+        "final_speech_text": full_record.get("final_speech_text", ""),
+        "route": full_record.get("route") or {},
+        "route_decision": full_record.get("route_decision") or {},
+        "turn_summary": full_record.get("turn_summary") or {},
+        "interaction": interaction,
+        "latency_ms": full_record.get("latency_ms", 0),
+        "status": full_record.get("status", ""),
+        "usage": full_record.get("usage") or {},
+        "errors": full_record.get("errors") or [],
+        "raw_payload": full_record.get("raw_payload"),
+        "diagnostic_checks_ref": checks_ref,
+        "detail_blob": _compress_detail(detail_payload),
+    }
 
 
 def _record_bytes(record: dict[str, Any]) -> int:
@@ -319,8 +547,78 @@ def _record_bytes(record: dict[str, Any]) -> int:
         return 0
 
 
-def _record_for_panel(record: dict[str, Any], *, include_raw: bool) -> dict[str, Any]:
-    panel_record = {key: value for key, value in record.items() if key != "raw_payload"}
+def _record_for_panel(
+    record: dict[str, Any],
+    *,
+    include_raw: bool,
+    shared_checks: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    detail_blob = record.get("detail_blob")
+    if isinstance(detail_blob, dict):
+        panel_record = {
+            key: value
+            for key, value in record.items()
+            if key
+            not in {
+                "raw_payload",
+                "detail_blob",
+                "storage_format",
+                "diagnostic_checks_ref",
+                "interaction",
+            }
+        }
+        detail = _decompress_payload(detail_blob) or {}
+        include_external = bool(detail.get("include_external_evidence", True))
+        for key, value in detail.items():
+            if key != "include_external_evidence":
+                panel_record[key] = value
+        diag = panel_record.get("diagnostic_snapshot")
+        if isinstance(diag, dict):
+            diag = dict(diag)
+            checks_ref = str(diag.pop("checks_ref", "") or "")
+            if checks_ref and shared_checks and checks_ref in shared_checks:
+                diag["checks"] = deepcopy(shared_checks[checks_ref])
+            elif diag.get("available") and "checks" not in diag:
+                diag["checks"] = []
+            panel_record["diagnostic_snapshot"] = diag
+
+        timeline = panel_record.get("timeline")
+        if not isinstance(timeline, list):
+            timeline = []
+        latency_ms = int(panel_record.get("latency_ms") or 0)
+        timeline_spans = _timeline_spans(timeline, total_ms=latency_ms)
+        event_stream = _event_stream(
+            timeline,
+            diag if isinstance(diag, dict) else {},
+            include_external_evidence=include_external,
+        )
+        verifier_mode = str(panel_record.get("verifier_mode") or "none")
+        panel_record["timeline_spans"] = timeline_spans
+        panel_record["event_stream"] = event_stream
+        panel_record["causal_chain"] = _causal_chain_summary(event_stream)
+        panel_record["critical_path"] = _critical_path(timeline_spans, verifier_mode)
+        panel_record["critical_path_flags"] = _critical_path_flags(timeline_spans)
+        panel_record["completion"] = _completion_summary(
+            str(panel_record.get("status") or ""), latency_ms, timeline_spans
+        )
+        panel_record["tool_calls_by_iteration"] = _tool_calls_by_iteration(
+            timeline_spans
+        )
+        panel_record["duplicate_tool_suppressions"] = _duplicate_tool_suppressions(
+            timeline_spans
+        )
+        panel_record["search_path"] = _search_path_summary(
+            panel_record.get("search_gate") or {},
+            panel_record.get("search_debug") or {},
+            panel_record.get("weather_context_path") or {},
+        )
+        panel_record["earcon_diagnostics"] = _earcon_diagnostics_summary(
+            panel_record.get("earcons") or {}, timeline_spans
+        )
+    else:
+        panel_record = {
+            key: value for key, value in record.items() if key != "raw_payload"
+        }
     if "schema_version" not in panel_record:
         # Records persisted before the trace schema was versioned get a
         # synthetic 0 so the panel can degrade gracefully instead of assuming

@@ -8,6 +8,7 @@ from typing import Literal
 
 from .capability_executor import (
     LocalActionCandidate,
+    household_capability_candidate,
     hvac_silent_candidate,
     local_action_candidate,
     roommind_control_candidate,
@@ -25,6 +26,10 @@ TaskFamily = Literal[
     "home_state",
     "home_inventory",
     "home_capability",
+    "list_management",
+    "timer_control",
+    "intercom",
+    "household_mode",
     "volume_control",
     "location_dependent_query",
     "external_current_info",
@@ -39,6 +44,10 @@ TaskFamily = Literal[
 TaskType = Literal[
     "home_control",
     "home_state",
+    "list_management",
+    "timer_control",
+    "intercom",
+    "household_mode",
     "device_state_query",
     "weather_query",
     "indoor_environment_query",
@@ -156,6 +165,21 @@ _HOME_CONTROL_RE = re.compile(
     r"(打开|开启|关闭|关掉|关上|开了|关了|调亮|调暗|设置|开一下|关一下)"
 )
 _HOME_STATE_RE = re.compile(r"(多少|是不是|现在|开着吗|关着吗|锁了吗|温度|湿度|状态)")
+_HOME_STATE_ANCHOR_RE = re.compile(
+    r"(卧室|客厅|厨房|餐厅|书房|卫生间|阳台|家里|室内|全屋|"
+    r"灯|空调|风扇|加湿器|电热毯|热水器|门锁|窗帘|扫地|开关|"
+    r"传感器|温度|湿度|空气|开着|关着|锁了|亮度|音量|温控|roommind)",
+    re.IGNORECASE,
+)
+_HOME_STATE_EXCLUDE_RE = re.compile(
+    r"(总督|总统|总理|首相|主席|州长|市长|季节|农历|阴历|阳历|节气|几点|时间|日期|星期|礼拜|假期)"
+)
+_CAPABILITY_OVERVIEW_RE = re.compile(
+    r"(?:(?:支持|有|能用|可以调用|提供|具备).{0,8}(?:哪些|什么).{0,4}(?:操作|工具|功能|能力))"
+    r"|(?:(?:能够|能|可以)(?:对|针对|给).{0,12}(?:做|进行|执行).{0,4}(?:哪些|什么)(?:操作|功能|事情))"
+    r"|(?:(?:你|请问)?(?:能|可以|能够|支持).{0,4}(?:写入|添加|新建|创建|删除|查看|操作|管理|设置|控制).{0,6}(?:待办|购物清单|清单|计时器|倒计时|家庭模式|广播).{0,4}(?:吗|嘛|\?|？)?$)"
+    r"|你会做什么|能做什么"
+)
 _DEVICE_STATE_QUESTION_RE = re.compile(
     r"(状态|开着|关着|开没开|关没关|打开了吗|关闭了吗|开启了吗|开了吗|关了吗|"
     r"是不是.{0,6}(开|关|锁)|有没有开|在运行吗|运行着吗|锁着吗|锁了吗|"
@@ -186,10 +210,10 @@ _EN_FORECAST_FUTURE_RE = re.compile(
     re.IGNORECASE,
 )
 _EXTERNAL_CURRENT_RE = re.compile(
-    r"(查一下|搜一下|搜索|网上|上网|联网|外网|最新|新闻|交通|说明书|错误码|固件|兼容|价格|电价|发布)"
+    r"(查一下|查询|帮我查|继续查|搜一下|搜索|网上|上网|联网|外网|最新|新闻|交通|说明书|错误码|固件|兼容|价格|电价|发布|现任|总督|总统|总理|首相|州长|市长)"
 )
 _EXPLICIT_EXTERNAL_RE = re.compile(
-    r"(搜一下|搜索|网上|上网|联网|外网|最新|新闻|交通|说明书|错误码|固件|兼容|价格|电价|发布)"
+    r"(搜一下|搜索|网上|上网|联网|外网|最新|新闻|交通|说明书|错误码|固件|兼容|价格|电价|发布|现任|总督|总统|总理|首相|州长|市长)"
 )
 _BARE_SEARCH_RE = re.compile(
     r"^(搜索一下|搜一下|查一下|联网查|上网查)[。！？!,.，\s]*$"
@@ -960,6 +984,24 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             metadata={"reason": unsafe_reason},
         )
 
+    if (hh_candidate := household_capability_candidate(value)) is not None:
+        return RouteDecision(
+            task_family=hh_candidate.family,  # type: ignore[arg-type]
+            task_type=hh_candidate.family,  # type: ignore[arg-type]
+            confidence=hh_candidate.confidence,
+            requires_llm=False,
+            allowed_tools=("local_service_call",),
+            next_action="execute_local",
+            route="local_action",
+            risk="low",
+            matched_capability=hh_candidate.action,
+            metadata={
+                "action": hh_candidate.action,
+                "domain": hh_candidate.domain,
+                "area": hh_candidate.area,
+            },
+        )
+
     if (silent_candidate := hvac_silent_candidate(value)) is not None:
         return _local_home_control_route(silent_candidate)
 
@@ -1003,6 +1045,18 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
 
     if _looks_like_environment_state_question(value):
         return _environment_or_escalated_route(value, confidence=0.82)
+
+    if _CAPABILITY_OVERVIEW_RE.search(value) and not _HOME_STATE_ANCHOR_RE.search(value) and not any(
+        w in value for w in ("设备", "实体", "房间")
+    ):
+        return RouteDecision(
+            task_family="home_capability",
+            task_type="capability_query",
+            confidence=0.94,
+            next_action="execute_local",
+            route="local_capability_overview",
+            matched_capability="capability_overview",
+        )
 
     inventory_spec = classify_inventory_query(value)
     if inventory_spec is not None:
@@ -1087,10 +1141,13 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
     if _looks_like_english_weather_query(value):
         return _environment_route(value, confidence=0.8)
 
-    if _WEATHER_RE.search(value):
+    if (
+        _WEATHER_RE.search(value)
+        and not _HOME_STATE_EXCLUDE_RE.search(value)
+    ):
         return _environment_route(value, confidence=0.86)
 
-    if _EXTERNAL_CURRENT_RE.search(value):
+    if _EXTERNAL_CURRENT_RE.search(value) and not _HOME_STATE_ANCHOR_RE.search(value):
         return RouteDecision(
             task_family="external_current_info",
             task_type="search_needed",
@@ -1103,7 +1160,11 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             matched_capability="external_current_info",
         )
 
-    if _HOME_STATE_RE.search(value):
+    if (
+        _HOME_STATE_RE.search(value)
+        and _HOME_STATE_ANCHOR_RE.search(value)
+        and not _HOME_STATE_EXCLUDE_RE.search(value)
+    ):
         return _environment_or_escalated_route(value, confidence=0.74)
 
     if english_knowledge := _english_stable_knowledge_route(value):
@@ -1172,6 +1233,60 @@ def decide_route(text: str) -> RouteDecision:  # noqa: C901, PLR0911, PLR0912
             matched_capability="home_control",
         )
 
+    if re.search(r"(?:待办|代办|购物清单|任务清单|待办清单|待办事项)", value):
+        return RouteDecision(
+            task_family="list_management",
+            task_type="list_management",
+            confidence=0.78,
+            requires_llm=True,
+            allowed_tools=(
+                "todo_get_items",
+                "todo_add_item",
+                "todo_complete_item",
+                "todo_remove_item",
+                "render_ui_card",
+            ),
+            next_action="answer_with_llm",
+            route="mid",
+            matched_capability="todo_list",
+        )
+
+    if re.search(r"(?:计时器|倒计时)", value):
+        return RouteDecision(
+            task_family="timer_control",
+            task_type="timer_control",
+            confidence=0.78,
+            requires_llm=True,
+            allowed_tools=("timer_control", "render_ui_card"),
+            next_action="answer_with_llm",
+            route="mid",
+            matched_capability="timer_control",
+        )
+
+    if re.search(r"(?:安静|静音|观影|电影|客人|访客|离家|睡眠)模式|家庭模式", value):
+        return RouteDecision(
+            task_family="household_mode",
+            task_type="household_mode",
+            confidence=0.78,
+            requires_llm=True,
+            allowed_tools=("household_mode_set",),
+            next_action="answer_with_llm",
+            route="mid",
+            matched_capability="household_mode",
+        )
+
+    if re.search(r"(?:全屋广播|房间广播|广播通知|喊话|传话)", value):
+        return RouteDecision(
+            task_family="intercom",
+            task_type="intercom",
+            confidence=0.78,
+            requires_llm=True,
+            allowed_tools=("household_announce",),
+            next_action="answer_with_llm",
+            route="mid",
+            matched_capability="intercom",
+        )
+
     if _CONTENT_GENERATION_RE.search(value):
         return RouteDecision(
             task_family="content_generation",
@@ -1234,14 +1349,42 @@ def task_family_for_text(text: str) -> TaskFamily:
     return decide_route(text).task_family
 
 
+def detect_utterance_language(text: str) -> Literal["en", "zh"]:
+    """Return 'en' for predominantly English utterances, otherwise 'zh'."""
+    s = str(text or "")
+    latin = sum(1 for ch in s if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    if latin >= 2 and (cjk == 0 or latin >= cjk * 4):
+        return "en"
+    return "zh"
+
+
+_WEATHER_ADVICE_RE = re.compile(
+    r"(穿什么|穿衣|衣服|外套|带伞|适合出门|出行建议|怎么穿|"
+    r"\b(?:what\s+(?:should\s+i|to)\s+wear|outfit|umbrella|jacket|coat|dress)\b)",
+    re.IGNORECASE,
+)
+
+
+def has_weather_advice_intent(text: str) -> bool:
+    """Return True when the utterance asks for clothing or outing advice with weather."""
+    return bool(_WEATHER_ADVICE_RE.search(str(text or "")))
+
+
 def _environment_route(text: str, *, confidence: float) -> RouteDecision:
     """Return the split environment/weather capability route for one query."""
     environment = classify_environment_query(text)
+    is_en = detect_utterance_language(text) == "en"
     task_type: TaskType = "home_state"
     matched_capability = "home_state"
     if environment.forecast_required:
         missing = () if environment.location_hint else ("location_hint",)
         contract = _contract_metadata("weather_forecast_query")
+        clarify_prompt = (
+            "Which city's forecast would you like to check?"
+            if is_en
+            else "你想查哪个地方明天的天气？"
+        )
         return RouteDecision(
             task_family="external_current_info",
             task_type="weather_forecast_query",
@@ -1250,7 +1393,7 @@ def _environment_route(text: str, *, confidence: float) -> RouteDecision:
             requires_llm=not missing,
             allowed_tools=("search_web",),
             next_action="search" if not missing else "clarify",
-            user_visible_prompt="" if not missing else "你想查哪个地方明天的天气？",
+            user_visible_prompt="" if not missing else clarify_prompt,
             route="mid" if not missing else "local_clarify",
             matched_capability="weather_forecast_query",
             scope=environment.scope or "outdoor_weather",

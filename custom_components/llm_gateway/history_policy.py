@@ -74,11 +74,49 @@ def _is_tool_result(message: dict[str, Any]) -> bool:
     return message.get("role") == "tool"
 
 
+def strip_completed_tool_transactions(
+    messages: list[dict[str, Any]],
+    *,
+    drop_error_speeches: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Drop prior-turn tool_calls/tool messages and transient error replies before the active turn."""
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    if last_user_idx <= 0:
+        return messages
+
+    error_set = {s.strip() for s in drop_error_speeches if s.strip()}
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if idx >= last_user_idx:
+            out.append(msg)
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant":
+            text = str(msg.get("content") or "").strip()
+            if error_set and text in error_set:
+                continue
+            if msg.get("tool_calls"):
+                if not text:
+                    continue
+                out.append({k: v for k, v in msg.items() if k != "tool_calls"})
+                continue
+        out.append(msg)
+    return out
+
+
 def bound_model_messages(
     messages: list[dict[str, Any]],
     *,
     max_messages: int = MAX_HISTORY_MESSAGES,
     min_recent: int = MIN_RECENT_MESSAGES,
+    strip_prior_tool_turns: bool = False,
+    drop_error_speeches: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], int]:
     """Bound provider-visible messages, returning them plus the elided count.
 
@@ -88,10 +126,15 @@ def bound_model_messages(
     between them, the orphaned tool results are dropped with the older
     span. A digest system note marks the elision point.
     """
+    if strip_prior_tool_turns or drop_error_speeches:
+        messages = strip_completed_tool_transactions(
+            messages,
+            drop_error_speeches=drop_error_speeches,
+        )
     non_system = [index for index, m in enumerate(messages) if not _is_system(m)]
     overflow = len(non_system) - max_messages
     if overflow <= 0:
-        return messages, 0
+        return _compact_prior_tool_results(messages), 0
 
     keep = max(min_recent, len(non_system) - overflow)
     # Candidate cut inside `non_system`: keep the last `keep` entries.
@@ -111,8 +154,44 @@ def bound_model_messages(
         "role": "system",
         "content": _DIGEST_TEMPLATE.format(count=elided),
     }
-    bounded = [*messages[:first_kept], digest, *messages[first_kept:]]
-    return bounded, elided
+    kept_prefix = [m for m in messages[:first_kept] if _is_system(m)]
+    bounded = [*kept_prefix, digest, *messages[first_kept:]]
+    return _compact_prior_tool_results(bounded), elided
+
+
+def _compact_prior_tool_results(
+    messages: list[dict[str, Any]],
+    *,
+    max_tool_chars: int = 240,
+) -> list[dict[str, Any]]:
+    """Collapse verbose tool outputs from earlier turns while keeping the latest turn intact."""
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    if last_user_idx <= 0:
+        return messages
+
+    changed = False
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if (
+            idx < last_user_idx
+            and msg.get("role") == "tool"
+            and isinstance(msg.get("content"), str)
+            and len(msg["content"]) > max_tool_chars
+        ):
+            out.append(
+                {
+                    **msg,
+                    "content": "[Prior tool result omitted to keep voice context bounded]",
+                }
+            )
+            changed = True
+        else:
+            out.append(msg)
+    return out if changed else messages
 
 
 def bounded_chat_messages(

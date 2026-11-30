@@ -32,7 +32,7 @@ _MULTI_ITEM_COUNT = 2
 _NORMALIZE_RE = re.compile(r"[\s《》「」『』“”\"'`·.。,:：，、_\-—!?！？]+")
 
 _CLOCK_TIME_ZH_RE = re.compile(
-    r"(现在几点|几点了|几点钟|当前时间|今天几号|今天几月几号|今天星期几|今天周几)"
+    r"(现在几点|几点了|几点钟|当前时间|什么时间|现在时间|几点几分|今天几号|今天几月几号|今天星期几|今天周几)"
 )
 _CLOCK_TIME_EN_RE = re.compile(
     r"\b(?:what\s+time\s+is\s+it|what'?s\s+the\s+time|what\s+date\s+is\s+it|what\s+day\s+is\s+it)\b",

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .capabilities import environment_metric_from_text
+from .capabilities import detect_utterance_language, environment_metric_from_text
 from .capability_executor import (
     LocalCapabilityResult,
     async_try_execute_local_capability,
@@ -54,6 +55,7 @@ class TurnLoopContext:
     turn_id: str = ""
     step: int = 0
     state: TurnLoopState = field(default_factory=TurnLoopState)
+    default_area_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +162,7 @@ async def run_turn_loop(  # noqa: PLR0913 - explicit policy overrides aid tests.
             turn_id=context.turn_id,
             step=step,
             state=state,
+            default_area_id=context.default_area_id,
         )
         step_started = time.monotonic()
         events.append(
@@ -392,6 +395,7 @@ class LocalLiveContextLoop:
                         weather,
                         time_horizon=context.route_decision.time_horizon or "now",
                         requested_metric=metric,
+                        language=detect_utterance_language(context.text),
                     ),
                     route_kind="local_weather",
                     route_model="weather_context_provider",
@@ -609,10 +613,21 @@ class DeterministicCapabilityLoop:
         context: TurnLoopContext,
         services: TurnLoopServices,
     ) -> TurnLoopResult | None:
-        capability = await services.execute_local_capability(
-            hass,
-            context.text,
-            context.route_decision,
+        fn = services.execute_local_capability
+        accepts_default_area = "default_area_id" in inspect.signature(fn).parameters
+        capability = (
+            await fn(
+                hass,
+                context.text,
+                context.route_decision,
+                default_area_id=context.default_area_id,
+            )
+            if accepts_default_area
+            else await fn(
+                hass,
+                context.text,
+                context.route_decision,
+            )
         )
         if capability is None or not capability.handled:
             return None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -48,6 +49,7 @@ class TurnToken:
 
     turn_id: str
     generation: int
+    scope: str = "default"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,20 +84,31 @@ class LLMGatewayRuntimeData:
     provider_selector: ProviderSelector
     voice_runs: VoiceRunRecorder
     turn_controller: TurnController
+    time_context_state: dict[str, dict[str, float]] = field(default_factory=dict)
+    guest_mode: bool = False
+    latest_ui_card: dict[str, Any] | None = None
+    household_mode: Any = None
 
 
 class TurnController:
-    """Track current turn generation and stale results."""
+    """Track current turn generation per spatial scope and LIFO turn disposers."""
 
     def __init__(self) -> None:
         self.current_turn_id = ""
         self.generation = 0
+        self._current_by_scope: dict[str, str] = {}
+        self._generation_by_scope: dict[str, int] = {}
         self._cancelled: dict[str, dict[str, Any]] = {}
+        self._disposers: dict[str, list[Callable[[], Any]]] = {}
 
-    def start(self, turn_id: str) -> TurnStart:
-        """Start a new turn and mark the previous active turn as stale."""
-        previous = self.current_turn_id
-        self.generation += 1
+    def start(self, turn_id: str, *, scope: str = "default") -> TurnStart:
+        """Start a new turn within *scope* and mark that scope's prior turn stale."""
+        norm_scope = str(scope or "default").strip() or "default"
+        previous = self._current_by_scope.get(norm_scope, "")
+        gen = self._generation_by_scope.get(norm_scope, 0) + 1
+        self._generation_by_scope[norm_scope] = gen
+        self._current_by_scope[norm_scope] = turn_id
+        self.generation = gen
         self.current_turn_id = turn_id
         cancelled_turn_id = ""
         cancel_reason = ""
@@ -105,26 +118,56 @@ class TurnController:
             self._cancelled[previous] = {
                 "reason": cancel_reason,
                 "superseded_by": turn_id,
-                "generation": self.generation,
+                "generation": gen,
+                "scope": norm_scope,
             }
         return TurnStart(
-            token=TurnToken(turn_id=turn_id, generation=self.generation),
+            token=TurnToken(turn_id=turn_id, generation=gen, scope=norm_scope),
             cancelled_turn_id=cancelled_turn_id,
             cancel_reason=cancel_reason,
         )
 
     def is_current(self, token: TurnToken) -> bool:
-        """Return whether a token still owns the active turn."""
+        """Return whether a token still owns its active scope turn."""
         return (
-            self.current_turn_id == token.turn_id
-            and self.generation == token.generation
+            self._current_by_scope.get(token.scope) == token.turn_id
+            and self._generation_by_scope.get(token.scope) == token.generation
             and token.turn_id not in self._cancelled
         )
 
+    def register_disposer(
+        self, token: TurnToken, disposer: Callable[[], Any]
+    ) -> None:
+        """Attach a LIFO revertible-effect callback to a turn."""
+        if not callable(disposer):
+            return
+        self._disposers.setdefault(token.turn_id, []).append(disposer)
+
+    async def async_dispose_turn(self, turn_id: str) -> int:
+        """Run and clear revertible-effect callbacks in LIFO order."""
+        callbacks = self._disposers.pop(turn_id, [])
+        ran = 0
+        for fn in reversed(callbacks):
+            try:
+                res = fn()
+                if inspect.isawaitable(res):
+                    await res
+                ran += 1
+            except Exception:  # noqa: BLE001 - every inverse op must attempt cleanup
+                LOGGER.warning("Turn disposer failed turn_id=%s", turn_id, exc_info=True)
+        return ran
+
     def finish(self, token: TurnToken) -> None:
-        """Clear the active turn if it still belongs to this token."""
+        """Clear the active scope turn if it still belongs to this token."""
         if self.is_current(token):
-            self.current_turn_id = ""
+            self._current_by_scope.pop(token.scope, None)
+            if self.current_turn_id == token.turn_id:
+                self.current_turn_id = ""
+
+    async def async_finish(self, token: TurnToken) -> int:
+        """Complete a turn and unwind all remaining turn-scoped disposers in LIFO order."""
+        self.finish(token)
+        return await self.async_dispose_turn(token.turn_id)
 
     def stale_attrs(self, token: TurnToken) -> dict[str, Any]:
         """Return trace-safe metadata explaining why a token is stale."""
@@ -132,8 +175,9 @@ class TurnController:
         return {
             "turn_id": token.turn_id,
             "generation": token.generation,
-            "current_turn_id": self.current_turn_id,
-            "current_generation": self.generation,
+            "scope": token.scope,
+            "current_turn_id": self._current_by_scope.get(token.scope, ""),
+            "current_generation": self._generation_by_scope.get(token.scope, 0),
             "cancel_reason": str(cancel.get("reason") or "not_current_turn"),
             "superseded_by": str(cancel.get("superseded_by") or ""),
         }

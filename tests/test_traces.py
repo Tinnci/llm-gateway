@@ -1363,3 +1363,162 @@ def test_trace_bytes_budget_keeps_newest_within_ceiling(hass, monkeypatch):
 def test_trace_bytes_budget_respects_non_json_values(monkeypatch):
     """The helper never raises on non-JSON-safe values."""
     assert traces_module._record_bytes({"bad": object()}) == 0
+
+
+async def test_trace_store_v2_compacts_dedups_checks_and_hydrates_losslessly(hass):
+    checks = [
+        {"id": f"chk-{i}", "status": "ok", "summary": "healthy " + ("x" * 60)}
+        for i in range(12)
+    ]
+    hass.states.async_set(
+        "sensor.kukui_diagnostic_snapshot",
+        "ok",
+        {
+            "snapshot": {
+                "schema_version": 1,
+                "generated_at": "2026-11-29T10:00:00+00:00",
+                "summary": {"state": "ok", "check_count": 12, "non_ok_count": 0},
+                "checks": checks,
+            }
+        },
+    )
+
+    store = TraceStore(hass, "entry-v2")
+    await store.async_load()
+    options = {
+        CONF_DIAGNOSTIC_TRACES: True,
+        CONF_TRACE_MAX_RUNS: 10,
+        CONF_TRACE_RETENTION_HOURS: 24,
+    }
+    for idx in range(3):
+        recorder = VoiceRunRecorder()
+        run_id = recorder.start(conversation_id="conv-v2", user_text=f"打开灯 {idx}")
+        recorder.mark(run_id, "route_decision", attrs={"effective_text": f"打开灯 {idx}"})
+        recorder.mark(
+            run_id,
+            "local_capability_execute",
+            attrs={"service_calls": [{"domain": "light", "service": "turn_on"}]},
+        )
+        await store.async_record_turn(
+            options,
+            TraceTurn(
+                conversation_id="conv-v2",
+                user_text=f"打开灯 {idx}",
+                assistant_text=f"已打开 {idx}。",
+                run_id=run_id,
+                route={"kind": "local_action", "model": "capability_executor", "terminal_outcome": "executed"},
+                latency_ms=45,
+                status="ok",
+                raw_payload={"messages": [{"role": "user", "content": f"打开灯 {idx}"}]},
+                timeline=recorder.finish(run_id, status="ok"),
+            ),
+        )
+
+    status = store.storage_status()
+    assert status["storage_format"] == traces_module.TRACE_STORAGE_FORMAT
+    assert status["shared_checks_count"] == 1
+    assert status["detail_compressed_bytes"] > 0
+
+    reloaded = TraceStore(hass, "entry-v2")
+    await reloaded.async_load()
+    page = reloaded.query_runs(traces_module.RunQuery(limit=5, contains="打开灯 2"))
+    assert len(page["records"]) == 1
+    assert page["records"][0]["interaction"]["dispatches"] == [
+        {"domain": "light", "service": "turn_on"}
+    ]
+
+    full = reloaded.snapshot()["records"][0]
+    assert len(full["timeline"]) == 4
+    assert len(full["timeline_spans"]) == 4
+    assert len(full["event_stream"]) >= 4
+    assert len(full["critical_path"]) == 4
+    assert len(full["diagnostic_snapshot"]["checks"]) == 12
+
+
+async def test_trace_store_migrates_legacy_v1_records_on_load(hass):
+    store = TraceStore(hass, "entry-migrate")
+    created_at = datetime.now(UTC).isoformat()
+    legacy_record = {
+        "schema_version": 1,
+        "id": "legacy-1",
+        "run_id": "legacy-1",
+        "created_at": created_at,
+        "conversation_id": "conv-legacy",
+        "user_text": "你好",
+        "assistant_text": "你好！",
+        "final_speech_text": "你好！",
+        "route": {"kind": "fast", "model": "m"},
+        "route_decision": {"task_type": "chat"},
+        "latency_ms": 20,
+        "status": "ok",
+        "timeline": [
+            {
+                "event_id": "ev-1",
+                "turn_id": "legacy-1",
+                "event_type": "gateway.received",
+                "occurred_at": created_at,
+                "monotonic_ms": 0,
+                "payload": {"status": "ok"},
+            }
+        ],
+        "event_stream": [
+            {
+                "event_id": "ev-1",
+                "turn_id": "legacy-1",
+                "event_type": "gateway.received",
+                "occurred_at": created_at,
+                "monotonic_ms": 0,
+                "payload": {"status": "ok"},
+            }
+        ]
+        * 5,
+        "timeline_spans": [{"stage": "received", "start_ms": 0, "duration_ms": 20, "status": "ok", "attrs": {}}],
+        "diagnostic_snapshot": {
+            "available": True,
+            "checks": [{"id": "c1", "status": "ok", "summary": "x" * 200} for _ in range(10)],
+        },
+        "errors": [],
+        "tools": [],
+        "raw_payload": None,
+    }
+    raw_before = len(traces_module.json.dumps({"records": [legacy_record]}))
+    await store._store.async_save({"records": [legacy_record]})
+
+    migrated = TraceStore(hass, "entry-migrate")
+    await migrated.async_load()
+    assert migrated.storage_status()["stored_bytes"] < raw_before
+    hydrated = migrated.get_run("legacy-1")
+    assert hydrated is not None
+    assert len(hydrated["timeline"]) == 1
+    assert len(hydrated["diagnostic_snapshot"]["checks"]) == 10
+
+
+async def test_trace_store_debounced_save_flushes_and_forget_last_gcs_checks(hass):
+    checks_a = [{"id": "a", "status": "ok", "summary": "first"}]
+    checks_b = [{"id": "b", "status": "ok", "summary": "second"}]
+    options = {CONF_DIAGNOSTIC_TRACES: True, CONF_TRACE_MAX_RUNS: 10, CONF_TRACE_RETENTION_HOURS: 24}
+
+    store = TraceStore(hass, "entry-debounce", save_delay_s=60.0)
+    await store.async_load()
+
+    hass.states.async_set("sensor.kukui_diagnostic_snapshot", "ok", {"snapshot": {"checks": checks_a}})
+    await store.async_record_turn(
+        options,
+        TraceTurn(conversation_id="c1", user_text="q1", assistant_text="a1", route={"kind": "fast"}, latency_ms=10, status="ok", raw_payload={}),
+    )
+    assert store._dirty is True
+
+    await store.async_flush()
+    assert store._dirty is False
+
+    hass.states.async_set("sensor.kukui_diagnostic_snapshot", "ok", {"snapshot": {"checks": checks_b}})
+    await store.async_record_turn(
+        options,
+        TraceTurn(conversation_id="c2", user_text="q2", assistant_text="a2", route={"kind": "fast"}, latency_ms=10, status="ok", raw_payload={}),
+    )
+    assert store.storage_status()["shared_checks_count"] == 2
+
+    assert await store.async_forget_last("c2") is True
+    assert store._dirty is False
+    assert store.storage_status()["records"] == 1
+    assert store.storage_status()["shared_checks_count"] == 1

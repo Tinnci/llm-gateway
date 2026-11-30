@@ -120,6 +120,9 @@ def run_summary(record: dict[str, Any]) -> dict[str, Any]:
 
 def _interaction_facts(record: dict[str, Any]) -> dict[str, Any]:
     """Keep the daily surface grounded without loading a diagnostic trace."""
+    precomputed = record.get("interaction")
+    if isinstance(precomputed, dict):
+        return deepcopy(precomputed)
     intent_text = str(record.get("user_text") or "")
     observations = []
     dispatches = []

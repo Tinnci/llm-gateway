@@ -49,7 +49,7 @@ _CONFIRM_RE = re.compile(
 _LOCATION_ONLY_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9·\-\s]{2,18}[。！？!,.，\s]*$")
 _ORDINAL_RE = re.compile(r"(?:第)?([一二三四五六七八九十\d])个?")
 _FOLLOWUP_NORMALIZE_RE = re.compile(r"[\s《》「」『』“”\"'`·.。,:：，、_\-—!?！？]+")
-_SHORT_LOCATION_MAX_LEN = 8
+_SHORT_LOCATION_MAX_LEN = 24
 MIN_FOLLOWUP_PART_LEN = 2
 
 
@@ -100,6 +100,45 @@ _LOCATION_MARKERS = (
     "广州",
     "深圳",
     "杭州",
+    "苏州",
+    "南京",
+    "成都",
+    "重庆",
+    "武汉",
+    "香港",
+)
+_EN_LOCATION_MARKERS = (
+    "shanghai",
+    "jingan",
+    "jing'an",
+    "pudong",
+    "beijing",
+    "guangzhou",
+    "shenzhen",
+    "hangzhou",
+    "suzhou",
+    "nanjing",
+    "chengdu",
+    "chongqing",
+    "wuhan",
+    "hong kong",
+    "tokyo",
+    "london",
+    "new york",
+    "san francisco",
+    "los angeles",
+    "singapore",
+    "seoul",
+    "paris",
+    "sydney",
+)
+_EMBEDDED_EN_LOC_RE = re.compile(
+    r"\b(?:in|at|for|from)\s+([A-Z][A-Za-z'\-]+(?:\s+[A-Z][A-Za-z'\-]+)?)\b"
+)
+_EMBEDDED_ZH_LOC_RE = re.compile(r"(?:在|查|去|看)([\u4e00-\u9fff]{2,6})(?:市|区|县)?")
+_EXPLICIT_NEW_CMD_IN_LOC_RE = re.compile(
+    r"(打开|关闭|音量|播放|暂停|停止|明天|后天|天气|\bweather\b|\bwho\s+is\b|\btell\s+me\b)",
+    re.IGNORECASE,
 )
 
 
@@ -412,6 +451,35 @@ def resolve_dialogue_transaction(  # noqa: PLR0911 - explicit transaction states
             interaction_state="awaiting_user_info",
         )
 
+    if (
+        "location" in frame.missing_referents
+        and not _EXPLICIT_NEW_CMD_IN_LOC_RE.search(value)
+        and (extracted_loc := _extract_location_value(value))
+    ):
+        updates = {"location_hint": extracted_loc}
+        frame.filled_referents.update(updates)
+        transition = stack.complete(frame)
+        return DialogueTransaction(
+            "slot_fill",
+            target_frame=frame,
+            slot_updates=updates,
+            effective_text=_weather_effective_text_from_route(
+                frame.route_decision,
+                extracted_loc,
+            ),
+            interaction_state="slot_filled",
+            transitions=(
+                DialogueTransition(
+                    "filled",
+                    frame.id,
+                    transition.from_status,
+                    transition.from_status,
+                    "location_resolved",
+                ),
+                transition,
+            ),
+        )
+
     if _looks_like_new_task(value):
         transition = stack.suspend(frame)
         return DialogueTransaction(
@@ -504,13 +572,33 @@ def interaction_state_for_policy_block(
     return "blocked"
 
 
+def _extract_location_value(value: str) -> str:
+    """Extract a city/region name from standalone or embedded follow-ups."""
+    cleaned = str(value or "").strip(" 。！？!,.，\"'“”`")
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if _LOCATION_ONLY_RE.match(cleaned) and (
+        any(marker in cleaned for marker in _LOCATION_MARKERS)
+        or any(marker in lowered for marker in _EN_LOCATION_MARKERS)
+        or len(cleaned) <= _SHORT_LOCATION_MAX_LEN
+    ):
+        return cleaned
+    for marker in _LOCATION_MARKERS:
+        if marker in cleaned:
+            return marker
+    for marker in _EN_LOCATION_MARKERS:
+        if re.search(rf"\b{re.escape(marker)}\b", lowered):
+            return marker.title()
+    if m := _EMBEDDED_EN_LOC_RE.search(cleaned):
+        return m.group(1).strip()
+    if m := _EMBEDDED_ZH_LOC_RE.search(cleaned):
+        return m.group(1).strip()
+    return ""
+
+
 def _looks_like_location(value: str) -> bool:
-    if not _LOCATION_ONLY_RE.match(value):
-        return False
-    return (
-        any(marker in value for marker in _LOCATION_MARKERS)
-        or len(value.strip()) <= _SHORT_LOCATION_MAX_LEN
-    )
+    return bool(_extract_location_value(value))
 
 
 def _looks_like_new_task(value: str) -> bool:
@@ -675,6 +763,15 @@ def _home_control_effective_text(operation: str, target_name: str) -> str:
 
 def _weather_effective_text_from_route(route: dict[str, Any], location: str) -> str:
     horizon = str(route.get("time_horizon") or "")
+    prompt = str(route.get("user_visible_prompt") or "")
+    is_en = bool(re.search(r"[A-Za-z]{4,}", prompt))
+    if is_en:
+        horizon_en = {
+            "tomorrow": "tomorrow's",
+            "future": "upcoming",
+            "today": "today's",
+        }.get(horizon, "tomorrow's")
+        return f"What's {horizon_en} weather in {location}?"
     horizon_text = {"tomorrow": "明天", "future": "未来", "today": "今天"}.get(
         horizon,
         "",

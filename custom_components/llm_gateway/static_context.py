@@ -43,6 +43,8 @@ CONTROLLABLE_DOMAINS = {
     "scene",
     "script",
     "switch",
+    "timer",
+    "todo",
     "vacuum",
     "water_heater",
 }
@@ -73,6 +75,7 @@ DOMAIN_LABELS = {
     "sensor": "传感器",
     "siren": "警报器",
     "switch": "开关",
+    "timer": "计时器",
     "todo": "清单",
     "vacuum": "扫地机",
     "valve": "阀门",
@@ -610,6 +613,7 @@ def render_scalar_state_answer(  # noqa: PLR0911
     if getattr(route_decision, "task_type", "") == "device_state_query":
         return _render_device_state_query(
             entities,
+            text=text,
             task_type=task_type,
             route_decision=route_decision,
             required_data=required_data,
@@ -868,9 +872,56 @@ def _device_state_hints(target_hint: str) -> set[str]:
     return hints
 
 
+_PLURAL_STATE_QUERY_RE = re.compile(
+    r"(?:哪些|哪几个|哪几盏|哪几台|有没有|所有|全部|几个|多少个)"
+    r"|\b(?:which|what|any|all)\b.*\b(?:lights?|lamps?|devices?|fans?|switches?|are\s+on|are\s+off)\b",
+    re.IGNORECASE,
+)
+_STATE_FILTER_ON_RE = re.compile(r"(开着|打开着|开启|亮着|运行中|\bon\b|\bopen\b)", re.IGNORECASE)
+_STATE_FILTER_OFF_RE = re.compile(r"(关着|关闭|熄灭|\boff\b|\bclosed\b)", re.IGNORECASE)
+
+
+def _clean_spoken_entity_name(
+    name: str,
+    *,
+    domain: str = "",
+    aliases: tuple[str, ...] = (),
+) -> str:
+    """Return a concise human-friendly device name without redundant suffixes or SKU noise."""
+    del aliases
+    base = str(name or "").split(",", 1)[0].strip() or str(name or "")
+    if domain == "light":
+        base = re.sub(r"E27\s*\d+lm智能", "", base, flags=re.IGNORECASE)
+        base = re.sub(r"LED光感", "", base, flags=re.IGNORECASE)
+        base = re.sub(r"\bV\d+\b", "", base, flags=re.IGNORECASE)
+        base = re.sub(r"^(?:Yeelight\s+|宜家)\s*", "", base, flags=re.IGNORECASE)
+        base = re.sub(r"\s+", " ", base).strip()
+        if re.search(
+            r"(?:灯|灯泡|挂灯|台灯|吸顶灯|lamp|light|bulb)\s+(?:灯|light)$",
+            base,
+            re.IGNORECASE,
+        ):
+            base = re.sub(r"\s+(?:灯|light)$", "", base, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", base).strip() or str(name or "")
+
+
+def _is_plural_state_query(text: str) -> bool:
+    return bool(_PLURAL_STATE_QUERY_RE.search(str(text or "")))
+
+
+def _requested_state_filter(text: str) -> str:
+    s = str(text or "")
+    if _STATE_FILTER_ON_RE.search(s) and not _STATE_FILTER_OFF_RE.search(s):
+        return "on"
+    if _STATE_FILTER_OFF_RE.search(s) and not _STATE_FILTER_ON_RE.search(s):
+        return "off"
+    return ""
+
+
 def _render_device_state_query(
     entities: tuple[ExposedEntity, ...],
     *,
+    text: str = "",
     task_type: str,
     route_decision: RouteDecision | None,
     required_data: tuple[str, ...],
@@ -881,6 +932,9 @@ def _render_device_state_query(
     domain = str(metadata.get("domain") or "")
     area = str(metadata.get("area") or "")
     target_hint = _normalize_query_text(str(metadata.get("device_hint") or ""))
+    latin = sum(1 for ch in text if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    is_en = latin >= 2 and (cjk == 0 or latin >= cjk * 4)
     candidates = tuple(entity for entity in entities if entity.domain == domain)
     if area:
         candidates = tuple(
@@ -906,7 +960,11 @@ def _render_device_state_query(
     if not candidates:
         area_label = f"{area}的" if area else ""
         return ScalarStateRenderResult(
-            speech=f"我没有找到{area_label}{label}的当前状态。",
+            speech=(
+                f"I couldn't find any matching {domain or 'device'} state."
+                if is_en
+                else f"我没有找到{area_label}{label}的当前状态。"
+            ),
             task_type=task_type,
             source="GetLiveContext",
             entity_count=0,
@@ -920,9 +978,95 @@ def _render_device_state_query(
             outcome_reason="requested_target_missing",
         )
     if len(candidates) > 1:
-        names = "、".join(entity.name for entity in candidates[:3])
+        if _is_plural_state_query(text):
+            state_filter = _requested_state_filter(text)
+            valid = tuple(
+                e for e in candidates if e.state not in {"unknown", "unavailable"}
+            )
+            if state_filter in {"on", "off"}:
+                want_on = state_filter == "on"
+                matched = tuple(
+                    e
+                    for e in valid
+                    if (e.state in {"on", "open", "unlocked", "playing", "cleaning"})
+                    == want_on
+                )
+                clean_names = [
+                    _clean_spoken_entity_name(e.name, domain=domain, aliases=e.aliases)
+                    for e in matched
+                ]
+                if matched:
+                    if is_en:
+                        names = ", ".join(clean_names)
+                        verb = "on" if want_on else "off"
+                        speech = f"{area + ' ' if area else ''}currently {verb}: {names}."
+                    else:
+                        names = "、".join(clean_names)
+                        verb = "开着" if want_on else "关着"
+                        prefix = f"{area}现在{verb}的有：" if area else f"现在{verb}的有："
+                        speech = f"{prefix}{names}。"
+                else:
+                    if is_en:
+                        verb = "on" if want_on else "off"
+                        speech = f"No {domain or 'devices'} are currently {verb}{(' in ' + area) if area else ''}."
+                    else:
+                        verb = "开着" if want_on else "关着"
+                        prefix = f"{area}目前没有" if area else "目前没有"
+                        speech = f"{prefix}{label}{verb}。"
+                return ScalarStateRenderResult(
+                    speech=speech,
+                    task_type=task_type,
+                    source="GetLiveContext",
+                    entity_count=len(matched),
+                    entities=matched,
+                    metrics=("state",),
+                    answerable=True,
+                    required_data=required_data,
+                    available_data=available_data,
+                    target_covered=True,
+                    outcome_reason="answered",
+                )
+            on_names = [
+                _clean_spoken_entity_name(e.name, domain=domain, aliases=e.aliases)
+                for e in valid
+                if e.state in {"on", "open", "unlocked", "playing", "cleaning"}
+            ]
+            if on_names:
+                speech = (
+                    f"{len(on_names)} of {len(valid)} are on: {', '.join(on_names)}."
+                    if is_en
+                    else f"{area or ''}共有{len(valid)}个{label}，其中开着的有：{'、'.join(on_names)}。"
+                )
+            else:
+                speech = (
+                    f"All {len(valid)} are currently off."
+                    if is_en
+                    else f"{area or ''}共有{len(valid)}个{label}，目前都关着。"
+                )
+            return ScalarStateRenderResult(
+                speech=speech,
+                task_type=task_type,
+                source="GetLiveContext",
+                entity_count=len(valid),
+                entities=valid,
+                metrics=("state",),
+                answerable=True,
+                required_data=required_data,
+                available_data=available_data,
+                target_covered=True,
+                outcome_reason="answered",
+            )
+        clean_list = [
+            _clean_spoken_entity_name(entity.name, domain=domain, aliases=entity.aliases)
+            for entity in candidates[:3]
+        ]
+        names = (", " if is_en else "、").join(clean_list)
         return ScalarStateRenderResult(
-            speech=f"找到多个{label}：{names}。你想问哪一个？",
+            speech=(
+                f"Found multiple {domain or 'devices'}: {names}. Which one did you mean?"
+                if is_en
+                else f"找到多个{label}：{names}。你想问哪一个？"
+            ),
             task_type=task_type,
             source="GetLiveContext",
             entity_count=len(candidates),
@@ -936,7 +1080,9 @@ def _render_device_state_query(
             outcome_reason="ambiguous_target",
         )
     selected = candidates[0]
-    spoken_name = selected.name.split(",", 1)[0].strip() or selected.name
+    spoken_name = _clean_spoken_entity_name(
+        selected.name, domain=domain, aliases=selected.aliases
+    )
     available_data = _available_data((selected,))
     if selected.state in {"unknown", "unavailable"}:
         return ScalarStateRenderResult(

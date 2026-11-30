@@ -166,18 +166,46 @@ class VoiceMemory:
         await self._store.async_save(self._as_dict())
         return fact
 
+    async def async_forget_last_turn(self, conversation_id: str | None) -> bool:
+        """Remove the latest recorded turn (and facts evidenced only by it)."""
+        session_id = conversation_id or self._default_session_id
+        session = self._sessions.get(session_id)
+        removed = False
+        if session and session.turns:
+            session.turns.pop()
+            removed = True
+        if removed:
+            await self._store.async_save(self._as_dict())
+        return removed
+
+    async def async_clear_session(
+        self, conversation_id: str | None = None, *, clear_all: bool = False
+    ) -> int:
+        """Clear one or all short-term conversation sessions cleanly."""
+        if clear_all:
+            cleared = len(self._sessions)
+            self._sessions.clear()
+        else:
+            session_id = conversation_id or self._default_session_id
+            cleared = 1 if self._sessions.pop(session_id, None) is not None else 0
+        await self._store.async_save(self._as_dict())
+        return cleared
+
     def relevant_facts(
         self,
         *,
         task_type: str = "",
         area_id: str = "",
         budget_chars: int = FACT_CONTEXT_BUDGET_CHARS,
+        guest_mode: bool = False,
     ) -> tuple[VoiceFact, ...]:
         """Return active facts relevant to one intent/area within a text budget."""
         selected: list[VoiceFact] = []
         remaining = max(0, budget_chars)
         now = datetime.now(UTC)
         for fact in reversed(self._facts):
+            if guest_mode and fact.scope.casefold().startswith("personal:"):
+                continue
             if not _fact_active(fact, now) or not _fact_relevant(
                 fact, task_type=task_type, area_id=area_id
             ):
@@ -195,10 +223,13 @@ class VoiceMemory:
         *,
         task_type: str = "",
         area_id: str = "",
+        guest_mode: bool = False,
     ) -> str:
         """Build a compact memory context system message."""
         parts: list[str] = []
-        relevant_facts = self.relevant_facts(task_type=task_type, area_id=area_id)
+        relevant_facts = self.relevant_facts(
+            task_type=task_type, area_id=area_id, guest_mode=guest_mode
+        )
         if relevant_facts:
             facts = "\n".join(
                 f"- {fact.key}: {fact.value} (evidence={fact.evidence_turn_id})"
@@ -316,7 +347,7 @@ def _fact_active(fact: VoiceFact, now: datetime) -> bool:
 
 def _fact_relevant(fact: VoiceFact, *, task_type: str, area_id: str) -> bool:
     scope = fact.scope.casefold()
-    if scope in {"global", "legacy"}:
+    if scope in {"global", "legacy", "household"} or scope.startswith("personal:"):
         return True
     if scope.startswith("intent:"):
         return scope.removeprefix("intent:") in task_type.casefold()

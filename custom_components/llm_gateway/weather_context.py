@@ -51,6 +51,30 @@ CONDITION_LABELS = {
     "windy": "有风",
     "windy-variant": "大风",
 }
+CONDITION_LABELS_EN = {
+    "clear-night": "clear",
+    "cloudy": "cloudy",
+    "exceptional": "extreme weather",
+    "fog": "foggy",
+    "hail": "hailing",
+    "lightning": "thunderstorm",
+    "lightning-rainy": "thunderstorms",
+    "partlycloudy": "partly cloudy",
+    "pouring": "heavy rain",
+    "rainy": "rainy",
+    "snowy": "snowy",
+    "snowy-rainy": "sleet",
+    "sunny": "sunny",
+    "windy": "windy",
+    "windy-variant": "windy",
+}
+_LOCATION_EN_MAP = {
+    "静安": "Jing'an",
+    "上海": "Shanghai",
+    "浦东": "Pudong",
+    "北京": "Beijing",
+    "当地": "Local",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +321,7 @@ def render_weather_context_answer(
     *,
     time_horizon: str,
     requested_metric: WeatherMetric | Literal[""] = "",
+    language: str = "zh",
 ) -> str:
     """Render a concise spoken weather answer."""
     if time_horizon in {"tomorrow", "future"} and context.forecasts.daily:
@@ -305,8 +330,93 @@ def render_weather_context_answer(
             context.location,
             forecast,
             time_horizon=time_horizon,
+            language=language,
         )
-    return _render_current_answer(context, requested_metric=requested_metric)
+    return _render_current_answer(
+        context, requested_metric=requested_metric, language=language
+    )
+
+
+_WIND_BEARING_EN: dict[str, str] = {
+    "东风": "east",
+    "南风": "south",
+    "西风": "west",
+    "北风": "north",
+    "东南风": "southeast",
+    "西南风": "southwest",
+    "东北风": "northeast",
+    "西北风": "northwest",
+}
+
+
+def format_forecast_for_llm(
+    context: WeatherContext,
+    *,
+    time_horizon: str = "tomorrow",
+    language: str = "zh",
+) -> str:
+    """Return a factual weather forecast summary for compound LLM advice turns."""
+    forecasts = context.forecasts.daily
+    if not forecasts:
+        return ""
+    forecast = _forecast_for_horizon(forecasts, time_horizon)
+    is_en = language == "en"
+    loc = _location_en(context.location) if is_en else context.location
+    condition = (
+        _condition_en(forecast.condition, forecast.condition_text)
+        if is_en
+        else (forecast.condition_text or _condition_label(forecast.condition))
+    )
+    parts = [f"location={loc}", f"horizon={time_horizon}", f"condition={condition}"]
+    if forecast.templow is not None and forecast.temperature is not None:
+        parts.append(
+            f"temp_range={_format_number(forecast.templow)}..{_format_number(forecast.temperature)}C"
+        )
+    elif forecast.temperature is not None:
+        parts.append(f"temp={_format_number(forecast.temperature)}C")
+    if forecast.humidity is not None:
+        parts.append(f"humidity={_format_number(forecast.humidity)}%")
+    if forecast.precipitation is not None:
+        parts.append(f"precipitation={_format_number(forecast.precipitation)}mm")
+    if forecast.wind_bearing:
+        bearing = (
+            _WIND_BEARING_EN.get(forecast.wind_bearing, forecast.wind_bearing)
+            if is_en
+            else forecast.wind_bearing
+        )
+        wind = bearing
+        if forecast.wind_speed is not None:
+            wind += f" {_format_number(forecast.wind_speed)}km/h"
+        parts.append(f"wind={wind}")
+    return ", ".join(parts)
+
+
+def _location_en(location: str) -> str:
+    return _LOCATION_EN_MAP.get(location, location)
+
+
+def _condition_en(condition: str, condition_text: str) -> str:
+    if mapped := CONDITION_LABELS_EN.get(condition):
+        return mapped
+    return {
+        "晴": "clear",
+        "多云": "partly cloudy",
+        "阴": "overcast",
+        "小雨": "light rain",
+        "中雨": "moderate rain",
+        "大雨": "heavy rain",
+        "雨": "rainy",
+        "雷阵雨": "thunderstorms",
+    }.get(condition_text, condition or "clear")
+
+
+def _translate_minutely_en(minutely: str) -> str:
+    text = minutely.strip()
+    if not text:
+        return ""
+    if "不会下雨" in text:
+        return "No rain expected in the next 2 hours."
+    return text
 
 
 def _render_forecast_answer(
@@ -314,7 +424,24 @@ def _render_forecast_answer(
     forecast: WeatherForecast,
     *,
     time_horizon: str,
+    language: str = "zh",
 ) -> str:
+    if language == "en":
+        loc_en = _location_en(location)
+        horizon_en = "tomorrow" if time_horizon == "tomorrow" else "upcoming forecast"
+        cond_en = _condition_en(forecast.condition, forecast.condition_text)
+        parts = [f"{loc_en} {horizon_en}: {cond_en}"]
+        if forecast.templow is not None and forecast.temperature is not None:
+            parts.append(
+                f"{_format_number(forecast.templow)} to {_format_number(forecast.temperature)}°C"
+            )
+        elif forecast.temperature is not None:
+            parts.append(f"{_format_number(forecast.temperature)}°C")
+        if forecast.humidity is not None:
+            parts.append(f"humidity {_format_number(forecast.humidity)}%")
+        if forecast.precipitation is not None and forecast.precipitation > 0:
+            parts.append(f"precipitation {_format_number(forecast.precipitation)} mm")
+        return ", ".join(parts) + "."
     label = "明天" if time_horizon == "tomorrow" else "未来"
     condition = forecast.condition_text or _condition_label(forecast.condition)
     parts = [f"{location}{label}天气：{condition}"]
@@ -337,11 +464,31 @@ def _render_current_answer(
     context: WeatherContext,
     *,
     requested_metric: WeatherMetric | Literal[""] = "",
+    language: str = "zh",
 ) -> str:
     current = context.current
-    metric_answer = _render_current_metric(context, requested_metric)
+    metric_answer = _render_current_metric(
+        context, requested_metric, language=language
+    )
     if metric_answer:
         return metric_answer
+    if language == "en":
+        loc_en = _location_en(context.location)
+        if requested_metric and requested_metric != "weather":
+            return f"{loc_en} has no {requested_metric.replace('_', ' ')} data right now."
+        cond_en = _condition_en(current.condition, current.condition_text)
+        parts = [f"{loc_en} is currently {cond_en}"]
+        if current.temperature is not None:
+            parts.append(f"{_format_number(current.temperature)}°C")
+        if current.humidity is not None:
+            parts.append(f"humidity {_format_number(current.humidity)}%")
+        if current.wind_speed is not None:
+            unit = current.wind_speed_unit or "km/h"
+            parts.append(f"wind {_format_number(current.wind_speed)} {unit}")
+        speech = ", ".join(parts) + "."
+        if note_en := _translate_minutely_en(context.nowcast.minutely):
+            speech += f" {note_en}"
+        return speech
     if requested_metric and requested_metric != "weather":
         metric_label = _weather_metric_label(requested_metric)
         return f"{context.location}当前没有可用的{metric_label}数据。"
@@ -374,9 +521,26 @@ def _render_current_answer(
     return speech
 
 
-def _render_current_metric(context: WeatherContext, requested_metric: str) -> str:
+def _render_current_metric(
+    context: WeatherContext, requested_metric: str, *, language: str = "zh"
+) -> str:
     current = context.current
-    location = context.location
+    location = _location_en(context.location) if language == "en" else context.location
+    if language == "en":
+        if requested_metric == "temperature" and current.temperature is not None:
+            return f"It's currently {_format_number(current.temperature)}°C in {location}."
+        if requested_metric == "humidity" and current.humidity is not None:
+            return f"Humidity in {location} is {_format_number(current.humidity)}%."
+        if requested_metric == "pressure" and current.pressure is not None:
+            unit = current.pressure_unit or "hPa"
+            return f"Pressure in {location} is {_format_number(current.pressure)} {unit}."
+        if requested_metric == "wind_speed" and current.wind_speed is not None:
+            unit = current.wind_speed_unit or "km/h"
+            return f"Wind speed in {location} is {_format_number(current.wind_speed)} {unit}."
+        if requested_metric == "visibility" and current.visibility is not None:
+            unit = current.visibility_unit or "km"
+            return f"Visibility in {location} is {_format_number(current.visibility)} {unit}."
+        return ""
     if requested_metric == "temperature" and current.temperature is not None:
         return f"{location}现在 {_format_number(current.temperature)} 度。"
     if requested_metric == "humidity" and current.humidity is not None:
