@@ -131,3 +131,72 @@ def test_strip_prior_tool_turns_keeps_active_turn_intact():
     )
     assert [m["role"] for m in bounded] == ["system", "user", "user", "assistant", "tool"]
     assert bounded[-1]["tool_call_id"] == "t2"
+
+
+def test_char_budget_elides_long_older_turns_while_preserving_active_turn():
+    messages = [
+        {"role": "system", "content": "base system prompt"},
+        {"role": "user", "content": "first question " + "a" * 300},
+        {"role": "assistant", "content": "first long reply " + "b" * 1000},
+        {"role": "user", "content": "second question " + "c" * 300},
+        {"role": "assistant", "content": "second long reply " + "d" * 1000},
+        {"role": "user", "content": "latest question"},
+    ]
+    bounded, elided = bound_model_messages(
+        messages,
+        max_messages=40,
+        min_recent=12,
+        max_chars=1500,
+    )
+
+    assert elided >= 2
+    assert bounded[0] == messages[0]
+    assert bounded[-1] == messages[-1]
+    assert any("omitted" in (m.get("content") or "") for m in bounded if m["role"] == "system")
+    kept_non_system_chars = sum(
+        len(str(m.get("content") or "")) for m in bounded if m["role"] != "system"
+    )
+    assert kept_non_system_chars <= 1500
+
+
+def test_char_budget_never_drops_active_turn_or_splits_tool_call():
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old turn"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-old",
+                    "type": "function",
+                    "function": {"name": "GetLiveContext", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-old", "content": "x" * 200},
+        {"role": "assistant", "content": "old reply " + "y" * 600},
+        {"role": "user", "content": "active question " + "z" * 400},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-active",
+                    "type": "function",
+                    "function": {"name": "search_web", "arguments": '{"query": "hi"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-active", "content": '{"ok": true}'},
+    ]
+    bounded, elided = bound_model_messages(messages, max_messages=40, max_chars=500)
+
+    assert elided >= 4
+    # Active turn (last user + tool_call + tool result) is completely preserved.
+    assert [m["role"] for m in bounded[-3:]] == ["user", "assistant", "tool"]
+    assert bounded[-1]["tool_call_id"] == "call-active"
+    # No orphaned tool messages exist anywhere in bounded output.
+    for idx, msg in enumerate(bounded):
+        if msg["role"] == "tool":
+            assert idx > 0 and bounded[idx - 1].get("tool_calls")

@@ -23,6 +23,9 @@ MAX_HISTORY_MESSAGES = 40
 MIN_RECENT_MESSAGES = 12
 """Recent tail always kept verbatim once trimming starts."""
 
+MAX_HISTORY_CHARS = 12_000
+"""Upper bound on total characters across retained non-system history messages."""
+
 _DIGEST_TEMPLATE = (
     "[Earlier conversation omitted ({count} messages) to fit the voice turn "
     "budget; recent context follows.]"
@@ -74,6 +77,21 @@ def _is_tool_result(message: dict[str, Any]) -> bool:
     return message.get("role") == "tool"
 
 
+def _message_char_len(message: dict[str, Any]) -> int:
+    """Return approximate character weight of one non-system message."""
+    total = len(str(message.get("content") or ""))
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function")
+            if isinstance(fn, dict):
+                total += len(str(fn.get("name") or ""))
+                total += len(str(fn.get("arguments") or ""))
+    return total
+
+
 def strip_completed_tool_transactions(
     messages: list[dict[str, Any]],
     *,
@@ -115,36 +133,71 @@ def bound_model_messages(
     *,
     max_messages: int = MAX_HISTORY_MESSAGES,
     min_recent: int = MIN_RECENT_MESSAGES,
+    max_chars: int = MAX_HISTORY_CHARS,
     strip_prior_tool_turns: bool = False,
     drop_error_speeches: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], int]:
     """Bound provider-visible messages, returning them plus the elided count.
 
     System messages are always retained. Trimming keeps the most recent
-    non-system tail and never orphans a ``tool`` message away from the
-    assistant ``tool_calls`` entry it answers: if the window would open
-    between them, the orphaned tool results are dropped with the older
-    span. A digest system note marks the elision point.
+    non-system tail bounded by both message count and character budget, and
+    never orphans a ``tool`` message away from the assistant ``tool_calls``
+    entry it answers: if the window would open between them, the orphaned tool
+    results are dropped with the older span. A digest system note marks the
+    elision point.
     """
     if strip_prior_tool_turns or drop_error_speeches:
         messages = strip_completed_tool_transactions(
             messages,
             drop_error_speeches=drop_error_speeches,
         )
+    messages = _compact_prior_tool_results(messages)
     non_system = [index for index, m in enumerate(messages) if not _is_system(m)]
-    overflow = len(non_system) - max_messages
-    if overflow <= 0:
-        return _compact_prior_tool_results(messages), 0
+    if not non_system:
+        return messages, 0
 
-    keep = max(min_recent, len(non_system) - overflow)
-    # Candidate cut inside `non_system`: keep the last `keep` entries.
-    first_kept = non_system[len(non_system) - keep]
+    overflow = len(non_system) - max_messages
+    if overflow > 0:
+        keep = max(min_recent, len(non_system) - overflow)
+        first_kept = non_system[len(non_system) - keep]
+    else:
+        first_kept = non_system[0]
 
     # Never open the window between an assistant tool-call entry and the
     # tool results answering it: an orphaned `tool` message would reference
     # a call the model can no longer see. Advance past such strays.
     while first_kept < len(messages) and _is_tool_result(messages[first_kept]):
         first_kept += 1
+
+    # Enforce total non-system character budget while always preserving the
+    # active turn (from the last user message onward, or the final non-system
+    # message if no user message is present).
+    if max_chars > 0:
+        last_user_idx = next(
+            (idx for idx in reversed(non_system) if messages[idx].get("role") == "user"),
+            non_system[-1],
+        )
+        kept_positions = [idx for idx in non_system if idx >= first_kept]
+        total_chars = sum(_message_char_len(messages[idx]) for idx in kept_positions)
+        pos = 0
+        while (
+            total_chars > max_chars
+            and pos + 1 < len(kept_positions)
+            and kept_positions[pos] < last_user_idx
+        ):
+            total_chars -= _message_char_len(messages[kept_positions[pos]])
+            pos += 1
+            while (
+                pos + 1 < len(kept_positions)
+                and kept_positions[pos] < last_user_idx
+                and _is_tool_result(messages[kept_positions[pos]])
+            ):
+                total_chars -= _message_char_len(messages[kept_positions[pos]])
+                pos += 1
+        if kept_positions:
+            first_kept = kept_positions[pos]
+            while first_kept < len(messages) and _is_tool_result(messages[first_kept]):
+                first_kept += 1
 
     elided = sum(1 for index in range(first_kept) if not _is_system(messages[index]))
     if elided <= 0:
@@ -156,7 +209,7 @@ def bound_model_messages(
     }
     kept_prefix = [m for m in messages[:first_kept] if _is_system(m)]
     bounded = [*kept_prefix, digest, *messages[first_kept:]]
-    return _compact_prior_tool_results(bounded), elided
+    return bounded, elided
 
 
 def _compact_prior_tool_results(
@@ -199,10 +252,12 @@ def bounded_chat_messages(
     *,
     max_messages: int = MAX_HISTORY_MESSAGES,
     min_recent: int = MIN_RECENT_MESSAGES,
+    max_chars: int = MAX_HISTORY_CHARS,
 ) -> tuple[list[dict[str, Any]], int]:
     """Convert chat-log content and bound it in one step."""
     return bound_model_messages(
         content_to_messages(content),
         max_messages=max_messages,
         min_recent=min_recent,
+        max_chars=max_chars,
     )

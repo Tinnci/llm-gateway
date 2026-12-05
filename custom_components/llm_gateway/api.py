@@ -194,6 +194,22 @@ class LLMGatewayClient:
                     if return_headers:
                         return data, etag, last_modified
                     return data
+        except asyncio.CancelledError:
+            model = (
+                str(json_payload.get("model") or "")
+                if isinstance(json_payload, dict)
+                else ""
+            )
+            LOGGER.warning(
+                "Gateway request cancelled method=%s path=%s model=%s elapsed_s=%.3f "
+                "payload_bytes=%d",
+                method,
+                path,
+                model or "none",
+                time.monotonic() - started,
+                payload_bytes,
+            )
+            raise
         except TimeoutError as err:
             LOGGER.warning(
                 "Gateway request timed out method=%s path=%s elapsed_s=%.3f "
@@ -304,6 +320,13 @@ class LLMGatewayClient:
                     if resp.status >= HTTPStatus.BAD_REQUEST:
                         raise LLMGatewayHTTPError(resp.status, await resp.text())
                     sample = await _consume_probe_stream(resp, model, started)
+        except asyncio.CancelledError:
+            LOGGER.warning(
+                "Latency probe cancelled path=chat/completions model=%s elapsed_s=%.3f",
+                model,
+                time.monotonic() - started,
+            )
+            raise
         except TimeoutError as err:
             raise LLMGatewayConnectionError(f"Timeout probing {model}") from err
         except aiohttp.ClientError as err:
@@ -346,6 +369,7 @@ class LLMGatewayClient:
         else:
             payload.pop("tools", None)
             payload.pop("tool_choice", None)
+        started = time.monotonic()
         try:
             async with asyncio.timeout(timeout_s):
                 async with self._session.post(
@@ -365,6 +389,14 @@ class LLMGatewayClient:
                         )
                     async for event in _preview_frames(response):
                         yield event
+        except asyncio.CancelledError:
+            LOGGER.warning(
+                "Preview stream cancelled path=chat/completions "
+                "model=%s elapsed_s=%.3f",
+                model,
+                time.monotonic() - started,
+            )
+            raise
         except TimeoutError as err:
             raise LLMGatewayConnectionError("Provider stream timed out") from err
         except (aiohttp.ClientError, UnicodeDecodeError) as err:
@@ -432,6 +464,7 @@ class LLMGatewayClient:
             stream=True,
         )
         timeout_s = max(1, int(timeout_s))
+        started = time.monotonic()
         LOGGER.info(
             "Streaming chat completion model=%s messages=%d tools=%d max_tokens=%d",
             model,
@@ -460,6 +493,14 @@ class LLMGatewayClient:
                         raise LLMGatewayHTTPError(response.status, body)
                     async for frame in _preview_frames(response):
                         yield frame
+        except asyncio.CancelledError:
+            LOGGER.warning(
+                "Streaming chat completion cancelled path=chat/completions model=%s "
+                "elapsed_s=%.3f",
+                model,
+                time.monotonic() - started,
+            )
+            raise
         except TimeoutError as err:
             raise LLMGatewayConnectionError(f"Timeout contacting {self._base_url}") from err
         except (aiohttp.ClientError, UnicodeDecodeError) as err:

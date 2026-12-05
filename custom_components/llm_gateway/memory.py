@@ -28,6 +28,10 @@ UNSTABLE_FAILURE_MARKERS = (
     "暂时没有本地状态数据",
     "设备操作没有完成",
     "模型服务暂时没有响应",
+    "这个请求不允许执行该工具",
+    "这个操作我还不能本地执行",
+    "抱歉，刚才未能实际执行这个操作",
+    "工具调用没有收敛",
 )
 
 
@@ -90,13 +94,36 @@ class FactWrite:
 class VoiceMemory:
     """Persistent structured memory plus short conversation sessions."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry_id: str,
+        *,
+        save_delay_s: float = 0.0,
+    ) -> None:
         self._store: Store[dict[str, Any]] = Store(
             hass, 1, f"{DOMAIN}.{entry_id}.memory"
         )
+        self._save_delay_s = max(0.0, float(save_delay_s))
+        self._dirty = False
         self._facts: list[VoiceFact] = []
         self._sessions: dict[str, SessionMemory] = {}
         self._default_session_id = entry_id
+
+    async def _async_schedule_save(self) -> None:
+        if self._save_delay_s > 0:
+            self._dirty = True
+            self._store.async_delay_save(self._as_dict, self._save_delay_s)
+            return
+        self._dirty = False
+        await self._store.async_save(self._as_dict())
+
+    async def async_flush(self) -> None:
+        """Persist any debounced pending memory updates immediately."""
+        if not self._dirty:
+            return
+        self._dirty = False
+        await self._store.async_save(self._as_dict())
 
     async def async_load(self) -> None:
         """Load persistent memory from Home Assistant storage."""
@@ -127,7 +154,7 @@ class VoiceMemory:
             session.summary = _merge_summary(session.summary, evicted)
             session.turns = session.turns[-RAW_TURN_LIMIT:]
         self._prune_sessions()
-        await self._store.async_save(self._as_dict())
+        await self._async_schedule_save()
 
     async def async_upsert_fact(self, write: FactWrite) -> VoiceFact:
         """Persist one explicit fact, replacing the same key within its scope."""
@@ -163,6 +190,7 @@ class VoiceMemory:
         ]
         self._facts.append(fact)
         self._facts = self._facts[-FACT_LIMIT:]
+        self._dirty = False
         await self._store.async_save(self._as_dict())
         return fact
 
@@ -175,6 +203,7 @@ class VoiceMemory:
             session.turns.pop()
             removed = True
         if removed:
+            self._dirty = False
             await self._store.async_save(self._as_dict())
         return removed
 
@@ -188,6 +217,7 @@ class VoiceMemory:
         else:
             session_id = conversation_id or self._default_session_id
             cleared = 1 if self._sessions.pop(session_id, None) is not None else 0
+        self._dirty = False
         await self._store.async_save(self._as_dict())
         return cleared
 
@@ -224,8 +254,10 @@ class VoiceMemory:
         task_type: str = "",
         area_id: str = "",
         guest_mode: bool = False,
+        include_session_turns: bool = True,
     ) -> str:
         """Build a compact memory context system message."""
+        self._prune_sessions()
         parts: list[str] = []
         relevant_facts = self.relevant_facts(
             task_type=task_type, area_id=area_id, guest_mode=guest_mode
@@ -237,15 +269,17 @@ class VoiceMemory:
             )
             parts.append(f"长期记忆：\n{facts}")
 
-        session_id = conversation_id or self._default_session_id
-        if session := self._sessions.get(session_id):
-            if session.summary:
-                parts.append(f"本轮会话摘要：{session.summary}")
-            if session.turns:
-                recent = "\n".join(
-                    _turn_context_line(turn) for turn in session.turns[-RAW_TURN_LIMIT:]
-                )
-                parts.append("最近上下文：\n" + recent)
+        if include_session_turns:
+            session_id = conversation_id or self._default_session_id
+            if session := self._sessions.get(session_id):
+                if session.summary:
+                    parts.append(f"本轮会话摘要：{session.summary}")
+                if session.turns:
+                    recent = "\n".join(
+                        _turn_context_line(turn)
+                        for turn in session.turns[-RAW_TURN_LIMIT:]
+                    )
+                    parts.append("最近上下文：\n" + recent)
 
         if not parts:
             return ""

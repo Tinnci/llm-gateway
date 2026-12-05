@@ -47,7 +47,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -
 
     # Configuration validates credentials; requests report provider availability.
     # Local history and fallback routing remain available during provider outages.
-    memory = VoiceMemory(hass, entry.entry_id)
+    memory = VoiceMemory(hass, entry.entry_id, save_delay_s=15.0)
     await memory.async_load()
     trace_store = TraceStore(hass, entry.entry_id, save_delay_s=15.0)
     await trace_store.async_load()
@@ -85,8 +85,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -
 async def async_unload_entry(hass: HomeAssistant, entry: LLMGatewayConfigEntry) -> bool:
     """Unload a config entry."""
     runtime = getattr(entry, "runtime_data", None)
-    if runtime is not None and hasattr(runtime, "trace_store"):
-        await runtime.trace_store.async_flush()
+    if runtime is not None:
+        if hasattr(runtime, "memory"):
+            await runtime.memory.async_flush()
+        if hasattr(runtime, "trace_store"):
+            await runtime.trace_store.async_flush()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 

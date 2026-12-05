@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -37,6 +38,7 @@ class ContextSlice:
     priority: int
     evidence_ids: tuple[str, ...] = ()
     preexisting: bool = False
+    dedup_entries: tuple[str, ...] = ()
 
 
 class ContextContributor(Protocol):
@@ -84,7 +86,12 @@ class ExistingContextContributor:
     """Expose HA-provided model context without injecting a second copy."""
 
     def __init__(self, system_messages: list[str]) -> None:
-        self._content = "\n\n".join(item for item in system_messages if item.strip())
+        self._messages = tuple(
+            item.strip()
+            for item in system_messages
+            if isinstance(item, str) and item.strip()
+        )
+        self._content = "\n\n".join(self._messages)
 
     async def async_get_context(
         self, _request: TurnContextRequest
@@ -98,6 +105,7 @@ class ExistingContextContributor:
             priority=1000,
             evidence_ids=("chat_log:system",),
             preexisting=True,
+            dedup_entries=self._messages,
         )
 
 
@@ -134,12 +142,12 @@ class MemoryContextContributor:
     async def async_get_context(
         self, request: TurnContextRequest
     ) -> ContextSlice | None:
-        conv_id = None if self._skip_session_turns else request.conversation_id
         content = self._memory.build_context(
-            conv_id,
+            request.conversation_id,
             task_type=request.task_type,
             area_id=request.area_id,
             guest_mode=self._guest_mode,
+            include_session_turns=not self._skip_session_turns,
         )
         if not content:
             return None
@@ -153,14 +161,70 @@ class MemoryContextContributor:
 
 
 def _format_compact_elapsed(seconds: float) -> str:
-    sec = max(0, int(seconds))
-    hours, rem = divmod(sec, 3600)
-    minutes, secs = divmod(rem, 60)
+    total_minutes = max(0, int(seconds) // 60)
+    hours, minutes = divmod(total_minutes, 60)
     if hours > 0:
-        return f"{hours}h {minutes}m {secs}s"
+        return f"{hours}h {minutes}m"
     if minutes > 0:
-        return f"{minutes}m {secs}s"
-    return f"{secs}s"
+        return f"{minutes}m"
+    return "<1m"
+
+
+def _format_minute_iso(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value).isoformat(timespec="minutes")
+    except ValueError:
+        return value
+
+
+_XML_WRAPPER_RE = re.compile(
+    r"^(<([a-zA-Z0-9_-]+)>)\n(.*)\n(</\2>)$",
+    re.DOTALL,
+)
+
+
+def _truncate_xml_block(text: str, limit: int) -> str | None:
+    match = _XML_WRAPPER_RE.match(text.strip())
+    if not match:
+        return None
+    open_tag, _tag_name, inner, close_tag = match.groups()
+    wrapper_overhead = len(open_tag) + 1 + len(close_tag)
+    if wrapper_overhead > limit:
+        return ""
+    inner_limit = limit - wrapper_overhead - 1
+    if inner_limit <= 0:
+        candidate = f"{open_tag}\n{close_tag}"
+        return candidate if len(candidate) <= limit else ""
+    truncated_inner = _truncate_lines(inner, inner_limit)
+    return f"{open_tag}\n{truncated_inner}\n{close_tag}" if truncated_inner else ""
+
+
+def _truncate_at_line_boundary(text: str, limit: int) -> str:
+    """Truncate text without cutting mid-line or leaving broken XML tags."""
+    if len(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    if (xml_truncated := _truncate_xml_block(text, limit)) is not None:
+        return xml_truncated
+    if "\n" not in text:
+        head = text[:limit]
+        if "<" in text and head.rfind("<") > head.rfind(">"):
+            return head[: head.rfind("<")].rstrip()
+        return head
+    return _truncate_lines(text, limit)
+
+
+def _truncate_lines(text: str, limit: int) -> str:
+    kept: list[str] = []
+    used = 0
+    for line in text.splitlines():
+        addition = len(line) + (1 if kept else 0)
+        if used + addition > limit:
+            break
+        kept.append(line)
+        used += addition
+    return "\n".join(kept).rstrip()
 
 
 class TimeContextContributor:
@@ -171,16 +235,16 @@ class TimeContextContributor:
             "list_management",
             "timer_control",
             "weather_forecast_query",
-            "home_control",
-            "home_state",
-            "general_conversation",
+            "time_query",
+            "calendar_query",
+            "schedule_query",
         }
     )
 
     def __init__(
         self,
         hass: HomeAssistant | None,
-        state_store: dict[str, dict[str, float]],
+        state_store: dict[str, dict[str, Any]],
         *,
         refresh_interval_ms: int = 600_000,
         now_provider: object | None = None,
@@ -240,7 +304,8 @@ class TimeContextContributor:
         )
         prev_turn_iso = bucket.get("prev_user_turn_iso")
         prev_line = (
-            f"Previous user turn: {prev_turn_iso} ({elapsed_str} ago)\n"
+            f"Previous user turn: {_format_minute_iso(prev_turn_iso)} "
+            f"({elapsed_str} ago)\n"
             if isinstance(prev_turn_iso, str) and prev_turn_iso
             else f"Elapsed since previous message: {elapsed_str}\n"
         )
@@ -252,7 +317,7 @@ class TimeContextContributor:
         lunar_str = format_lunar_date(now_dt.date())
         reading = (
             "<system-reminder>\n"
-            f"Current local time: {now_dt.isoformat(timespec='seconds')} ({tz_name}, {weekday})\n"
+            f"Current local time: {now_dt.isoformat(timespec='minutes')} ({tz_name}, {weekday})\n"
             f"Chinese lunar date: 农历{lunar_str}\n"
             f"Home timezone is {tz_name}; interpret unqualified relative dates and times ('今晚', '明天', '半小时后') in {tz_name}.\n"
             f"{prev_line}"
@@ -292,13 +357,19 @@ class TurnContextComposer:
                 skipped.append(item.id)
                 continue
             seen.add(normalized)
+            for entry in item.dedup_entries:
+                if entry:
+                    seen.add(entry)
             if item.preexisting:
                 selected.append(item)
                 continue
             if remaining <= 0:
                 skipped.append(item.id)
                 continue
-            content = item.content[:remaining]
+            content = _truncate_at_line_boundary(item.content, remaining)
+            if not content:
+                skipped.append(item.id)
+                continue
             if len(content) < len(item.content):
                 truncated.append(item.id)
             selected.append(

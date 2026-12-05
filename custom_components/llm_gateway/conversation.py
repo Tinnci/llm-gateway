@@ -93,7 +93,11 @@ from .grounding import (
 )
 from .ha_tool_names import canonical_ha_tool_name
 from .history_policy import bound_model_messages, content_to_messages
-from .policy import should_force_search_in_voice_path, validate_tool_call
+from .policy import (
+    effective_allowed_tools,
+    should_force_search_in_voice_path,
+    validate_tool_call,
+)
 from .providers import (
     async_chat_completion_with_fallback,
     async_stream_chat_completion_with_fallback,
@@ -584,8 +588,33 @@ def _resolve_satellite_area_id(
     return ""
 
 
+_SESSION_MEMORY_PREFIX = "以下是助手可用的本地记忆。"
+_MAX_DIALOGUE_FRAME_KEYS = 128
+_DIALOGUE_FRAME_TTL_S = 1800.0
+
+
+def _is_ha_home_tool_name(tool_name: str) -> bool:
+    """Return whether a tool operates on Home Assistant home/device/room entities."""
+    canonical = canonical_ha_tool_name(tool_name)
+    return canonical.startswith("Hass") or canonical in {
+        LIVE_CONTEXT_TOOL_NAME,
+        ROOMMIND_STATUS_TOOL_NAME,
+        ROOMMIND_CONTROL_TOOL_NAME,
+    }
+
+
+def _needs_ha_entity_inventory(
+    effective_tools: list[dict[str, Any]] | None,
+    route_decision: RouteDecision,
+) -> bool:
+    """Return whether the current LLM call needs HA's exposed entity inventory."""
+    if effective_tools:
+        return any(_is_ha_home_tool_name(_tool_name(tool)) for tool in effective_tools)
+    return any(_is_ha_home_tool_name(name) for name in route_decision.allowed_tools)
+
+
 def _trim_entity_inventory_prompt(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """Strip HA's bulky exposed-entity dump when no tools are exposed for this turn."""
+    """Strip HA's bulky exposed-entity dump when no HA home/device tool is exposed."""
     trimmed = False
     out: list[dict[str, Any]] = []
     markers = (
@@ -609,47 +638,12 @@ def _trim_entity_inventory_prompt(messages: list[dict[str, Any]]) -> tuple[list[
 def _filter_visible_tools(
     tools: list[dict[str, Any]] | None,
     route_decision: RouteDecision,
+    user_text: str = "",
 ) -> list[dict[str, Any]] | None:
-    """Expose only tools allowed by the capability route."""
+    """Expose only tools authorized by the canonical effective tool scope."""
     if tools is None:
         return None
-    allowed = set(route_decision.allowed_tools)
-    forbidden = set(getattr(route_decision, "forbidden_tools", ()) or ())
-    if "GetLiveContext" in allowed and route_decision.task_family in {
-        "home_state",
-        "home_control",
-        "home_inventory",
-        "home_capability",
-    }:
-        allowed.add(ROOMMIND_STATUS_TOOL_NAME)
-    if (
-        route_decision.task_family in {"home_control", "home_state", "household_mode"}
-        and (
-            {"HassCallService", "HassTurnOn", "HassTurnOff"} & allowed
-            or route_decision.requires_llm
-        )
-        and not ({"HassCallService", "HassTurnOn"} & forbidden)
-    ):
-        allowed.add(ROOMMIND_CONTROL_TOOL_NAME)
-        allowed.add(HOUSEHOLD_MODE_TOOL_NAME)
-    if route_decision.task_family in {"list_management", "home_state", "home_control"}:
-        allowed.add(TODO_GET_TOOL_NAME)
-        if not ({"HassCallService", "HassTurnOn"} & forbidden):
-            allowed.update({TODO_ADD_TOOL_NAME, TODO_COMPLETE_TOOL_NAME, TODO_REMOVE_TOOL_NAME})
-    if route_decision.task_family in {"timer_control", "home_state", "home_control"}:
-        allowed.add(TIMER_TOOL_NAME)
-    if route_decision.task_family in {"intercom", "home_control"} and not ({"HassCallService"} & forbidden):
-        allowed.add(INTERCOM_TOOL_NAME)
-    if route_decision.task_family in {
-        "home_state",
-        "home_control",
-        "list_management",
-        "timer_control",
-        "external_current_info",
-        "location_dependent_query",
-    }:
-        allowed.add(GENUI_TOOL_NAME)
-    allowed -= forbidden
+    allowed = effective_allowed_tools(route_decision, user_text=user_text)
     if not allowed:
         return []
     return [
@@ -862,6 +856,7 @@ class LLMGatewayConversationEntity(
         """Initialize the agent."""
         self.entry = entry
         self._dialogue_frames: dict[str, DialogueFrameStack] = {}
+        self._dialogue_frames_updated_at: dict[str, float] = {}
         self._attr_unique_id = entry.entry_id
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
@@ -941,6 +936,35 @@ class LLMGatewayConversationEntity(
         )
         return True
 
+    def _drop_dialogue_frame(self, pending_key: str) -> None:
+        """Remove a pending dialogue frame entry and its timestamp."""
+        self._dialogue_frames.pop(pending_key, None)
+        self._dialogue_frames_updated_at.pop(pending_key, None)
+
+    def _prune_dialogue_frames(self, now: float | None = None) -> None:
+        """Evict empty, expired, or excess dialogue frame stacks."""
+        current = time.monotonic() if now is None else now
+        stale_keys = [
+            key
+            for key, stack in self._dialogue_frames.items()
+            if stack.active_frame() is None
+            or (
+                key in self._dialogue_frames_updated_at
+                and current - self._dialogue_frames_updated_at[key]
+                > _DIALOGUE_FRAME_TTL_S
+            )
+        ]
+        for key in stale_keys:
+            self._drop_dialogue_frame(key)
+        overflow = len(self._dialogue_frames) - _MAX_DIALOGUE_FRAME_KEYS
+        if overflow > 0:
+            oldest = sorted(
+                self._dialogue_frames,
+                key=lambda k: self._dialogue_frames_updated_at.get(k, 0.0),
+            )[:overflow]
+            for key in oldest:
+                self._drop_dialogue_frame(key)
+
     async def _async_handle_message(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
         user_input: conversation.ConversationInput,
@@ -995,46 +1019,62 @@ class LLMGatewayConversationEntity(
             "speech_captured",
             attrs={"short_text": "已听到。"},
         )
-        try:
-            await chat_log.async_provide_llm_data(
-                user_input.as_llm_context(DOMAIN),
-                options.get(CONF_LLM_HASS_API),
-                options.get(CONF_PROMPT),
-                user_input.extra_system_prompt,
-            )
-        except conversation.ConverseError as err:
-            self._mark_run(
-                runtime,
-                run_id,
-                "llm_data",
-                status="error",
-                attrs={"error": type(err).__name__},
-            )
-            runtime.voice_runs.finish(
-                run_id,
-                status="error",
-                latency_ms=int((time.monotonic() - started) * 1000),
-            )
-            async_finish = getattr(runtime.turn_controller, "async_finish", None)
-            if callable(async_finish):
-                await async_finish(turn_token)
-            else:
-                runtime.turn_controller.finish(turn_token)
-            return err.as_conversation_result()
-        self._mark_run(runtime, run_id, "llm_data")
+        llm_data_loaded = False
+        ephemeral_system_prompts: list[str] = []
+
+        async def _ensure_llm_data() -> conversation.ConversationResult | None:
+            nonlocal llm_data_loaded
+            if llm_data_loaded:
+                return None
+            try:
+                await chat_log.async_provide_llm_data(
+                    user_input.as_llm_context(DOMAIN),
+                    options.get(CONF_LLM_HASS_API),
+                    options.get(CONF_PROMPT),
+                    user_input.extra_system_prompt,
+                )
+            except conversation.ConverseError as err:
+                self._mark_run(
+                    runtime,
+                    run_id,
+                    "llm_data",
+                    status="error",
+                    attrs={"error": type(err).__name__},
+                )
+                runtime.voice_runs.finish(
+                    run_id,
+                    status="error",
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                )
+                async_finish = getattr(runtime.turn_controller, "async_finish", None)
+                if callable(async_finish):
+                    await async_finish(turn_token)
+                else:
+                    runtime.turn_controller.finish(turn_token)
+                return err.as_conversation_result()
+            llm_data_loaded = True
+            self._mark_run(runtime, run_id, "llm_data")
+            return None
+
+        self._prune_dialogue_frames()
         pending_key = dialogue_pending_key(
             user_input.conversation_id,
             getattr(user_input, "device_id", "") or "",
             self.entry.entry_id,
         )
-        frame_stack = self._dialogue_frames.setdefault(
-            pending_key,
-            DialogueFrameStack(),
+        existing_stack = self._dialogue_frames.get(pending_key)
+        frame_stack = (
+            existing_stack if existing_stack is not None else DialogueFrameStack()
         )
         dialogue_transaction = resolve_dialogue_transaction(
             user_input.text,
             frame_stack,
         )
+        if frame_stack.active_frame() is not None:
+            self._dialogue_frames[pending_key] = frame_stack
+            self._dialogue_frames_updated_at[pending_key] = time.monotonic()
+        elif existing_stack is not None:
+            self._drop_dialogue_frame(pending_key)
         for transition in dialogue_transaction.transitions:
             self._mark_run(
                 runtime,
@@ -1075,9 +1115,9 @@ class LLMGatewayConversationEntity(
         if dialogue_transaction.relation == "new_task" and (
             dialogue_transaction.suspended_frame is not None
         ):
-            self._dialogue_frames.pop(pending_key, None)
+            self._drop_dialogue_frame(pending_key)
         if dialogue_transaction.relation == "cancellation":
-            self._dialogue_frames.pop(pending_key, None)
+            self._drop_dialogue_frame(pending_key)
             self._mark_run(
                 runtime,
                 run_id,
@@ -1126,11 +1166,9 @@ class LLMGatewayConversationEntity(
             )
         if dialogue_transaction.relation == "slot_fill":
             if frame_stack.active_frame() is None:
-                self._dialogue_frames.pop(pending_key, None)
-            _insert_system_once(
-                chat_log.content,
-                f"Resolved follow-up request: {effective_text}",
-                index=1,
+                self._drop_dialogue_frame(pending_key)
+            ephemeral_system_prompts.append(
+                f"Resolved follow-up request: {effective_text}"
             )
 
         route_decision = _apply_search_offer_followup(
@@ -1159,7 +1197,7 @@ class LLMGatewayConversationEntity(
         if dialogue_transaction.relation == "unresolved":
             if dialogue_transaction.expired:
                 if frame_stack.active_frame() is None:
-                    self._dialogue_frames.pop(pending_key, None)
+                    self._drop_dialogue_frame(pending_key)
             elif route_decision.task_family == "unknown_or_ambiguous":
                 prompt = dialogue_transaction.prompt or "还需要补充信息。"
                 self._mark_run(
@@ -1195,7 +1233,7 @@ class LLMGatewayConversationEntity(
                     turn_token,
                 )
             else:
-                self._dialogue_frames.pop(pending_key, None)
+                self._drop_dialogue_frame(pending_key)
 
         first_response = decide_first_response(effective_text, route_decision)
         self._mark_run(
@@ -1272,6 +1310,9 @@ class LLMGatewayConversationEntity(
         if multi_intent_plan.is_multi_intent and not _should_bypass_multi_intent(
             multi_intent_plan
         ):
+            if _multi_intent_is_local(multi_intent_plan):
+                if (err_result := await _ensure_llm_data()) is not None:
+                    return err_result
             return await self._async_handle_multi_intent(
                 user_input,
                 chat_log,
@@ -1365,14 +1406,10 @@ class LLMGatewayConversationEntity(
                         if turn_lang == "en"
                         else ""
                     )
-                    chat_log.content.append(
-                        conversation.SystemContent(
-                            content=(
-                                "Local weather forecast context (use this factual data directly "
-                                f"for the user's home location without asking for location): {forecast_snippet}."
-                                f"{lang_rule}"
-                            )
-                        )
+                    ephemeral_system_prompts.append(
+                        "Local weather forecast context (use this factual data directly "
+                        f"for the user's home location without asking for location): {forecast_snippet}."
+                        f"{lang_rule}"
                     )
                     route_decision = replace(
                         route_decision,
@@ -1403,6 +1440,9 @@ class LLMGatewayConversationEntity(
             loop_context,
         )
         if selected_loop is not None:
+            if selected_loop.name == "local_live_context":
+                if (err_result := await _ensure_llm_data()) is not None:
+                    return err_result
             self._mark_run(
                 runtime,
                 run_id,
@@ -1449,7 +1489,9 @@ class LLMGatewayConversationEntity(
                     pending_key,
                     DialogueFrameStack(),
                 )
+                self._dialogue_frames_updated_at[pending_key] = time.monotonic()
                 transitions = stack.push(frame)
+                self._prune_dialogue_frames()
                 for transition in transitions:
                     self._mark_run(
                         runtime,
@@ -1552,6 +1594,7 @@ class LLMGatewayConversationEntity(
                 )
                 if cleared_history:
                     self._dialogue_frames.clear()
+                    self._dialogue_frames_updated_at.clear()
                     chat_log.content[:] = [
                         c
                         for c in chat_log.content[:1]
@@ -1600,6 +1643,8 @@ class LLMGatewayConversationEntity(
                 turn_token,
             )
         if first_response.task_type in INVENTORY_TASK_TYPES:
+            if (err_result := await _ensure_llm_data()) is not None:
+                return err_result
             inventory = render_device_inventory(
                 effective_text,
                 chat_log.content,
@@ -1674,10 +1719,13 @@ class LLMGatewayConversationEntity(
                 route_decision,
                 run_id,
                 turn_token,
+                effective_text=effective_text,
             )
             if weather_result is not None:
                 return weather_result
 
+        if (err_result := await _ensure_llm_data()) is not None:
+            return err_result
         route = select_model_route(effective_text, options, route_decision)
         self._mark_run(
             runtime,
@@ -1696,7 +1744,11 @@ class LLMGatewayConversationEntity(
                 conversation_id=user_input.conversation_id,
                 route_kind=route.kind,
                 task_type=route_decision.task_type,
-                area_id=str(route_decision.metadata.get("area") or ""),
+                area_id=str(
+                    route_decision.metadata.get("area")
+                    or _resolve_satellite_area_id(self.hass, user_input)
+                    or ""
+                ),
             ),
             run_id,
         )
@@ -1707,6 +1759,14 @@ class LLMGatewayConversationEntity(
                 strip_prior_tool_turns=True,
                 drop_error_speeches=(GATEWAY_ERROR_SPEECH,),
             )
+            if ephemeral_system_prompts:
+                messages = [
+                    *messages,
+                    *(
+                        {"role": "system", "content": note}
+                        for note in ephemeral_system_prompts
+                    ),
+                ]
             task_id = runtime.deep_tasks.submit(
                 route=route,
                 messages=messages,
@@ -1750,6 +1810,7 @@ class LLMGatewayConversationEntity(
                 first_response,
                 turn_token,
                 route_decision,
+                ephemeral_system_prompts=tuple(ephemeral_system_prompts),
             )
 
         return await self._async_finalize_turn(
@@ -1845,6 +1906,8 @@ class LLMGatewayConversationEntity(
         route_decision: RouteDecision,
         run_id: str,
         turn_token: TurnToken,
+        *,
+        effective_text: str | None = None,
     ) -> conversation.ConversationResult | None:
         """Answer weather turns from HA weather entities before sensor fallback."""
         runtime = self.entry.runtime_data
@@ -1885,11 +1948,12 @@ class LLMGatewayConversationEntity(
                 )
                 return None
 
+        query_text = effective_text or user_input.text
         speech = render_weather_context_answer(
             context,
             time_horizon=route_decision.time_horizon or "now",
-            requested_metric=environment_metric_from_text(user_input.text),
-            language=detect_utterance_language(user_input.text),
+            requested_metric=environment_metric_from_text(query_text),
+            language=detect_utterance_language(query_text),
         )
         self._mark_run(
             runtime,
@@ -2923,6 +2987,18 @@ class LLMGatewayConversationEntity(
                         and "<system-reminder>" in str(existing.content or "")
                     )
                 ]
+            if (
+                item.id == "session_memory"
+                or _SESSION_MEMORY_PREFIX in item.content
+            ):
+                chat_log.content[:] = [
+                    existing
+                    for existing in chat_log.content
+                    if not (
+                        isinstance(existing, conversation.SystemContent)
+                        and _SESSION_MEMORY_PREFIX in str(existing.content or "")
+                    )
+                ]
             _insert_system_once(chat_log.content, item.content, index=1)
         self._mark_run(
             runtime,
@@ -2944,6 +3020,8 @@ class LLMGatewayConversationEntity(
         first_response: FirstResponseDecision,
         turn_token: TurnToken,
         route_decision: RouteDecision,
+        *,
+        ephemeral_system_prompts: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         """Drive the model, executing tool calls until it returns a final answer."""
         runtime = self.entry.runtime_data
@@ -2965,13 +3043,16 @@ class LLMGatewayConversationEntity(
                 for spec in build_external_tool_specs(declaration, options, hass=self.hass)
             ]
             tools = [*(tools or []), *specs]
-        tools = _filter_visible_tools(tools, route_decision)
+        effective_allowed = effective_allowed_tools(
+            route_decision, user_text=user_text
+        )
+        tools = _filter_visible_tools(tools, route_decision, user_text=user_text)
         self._mark_run(
             runtime,
             run_id,
             "visible_tool_schema",
             attrs={
-                "allowed_tools": list(route_decision.allowed_tools),
+                "allowed_tools": sorted(effective_allowed),
                 "visible_tool_schema": [_tool_name(tool) for tool in tools or []],
                 "task_type": route_decision.task_type,
             },
@@ -2979,7 +3060,6 @@ class LLMGatewayConversationEntity(
 
         force_tool_call = False
         force_final = False
-        forced_final_contract_added = False
         total_executed_tools = 0
         mutation_retry_used = False
         tool_counts: dict[tuple[str, str], int] = {}
@@ -2995,11 +3075,6 @@ class LLMGatewayConversationEntity(
                 runtime, run_id, turn_token, reason="stale_before_provider"
             ):
                 return provider_runs
-            if force_final and not forced_final_contract_added:
-                chat_log.content.append(
-                    conversation.SystemContent(content=FORCED_FINAL_CONTRACT)
-                )
-                forced_final_contract_added = True
             effective_tools = None if (force_final or not tools) else tools
             messages, elided = bound_model_messages(
                 content_to_messages(chat_log.content),
@@ -3007,16 +3082,26 @@ class LLMGatewayConversationEntity(
                 drop_error_speeches=(GATEWAY_ERROR_SPEECH,),
             )
             inventory_trimmed = False
-            if not effective_tools and not route_decision.allowed_tools:
+            if not _needs_ha_entity_inventory(effective_tools, route_decision):
                 messages, inventory_trimmed = _trim_entity_inventory_prompt(messages)
+            outbound_ephemeral: list[dict[str, Any]] = [
+                {"role": "system", "content": note}
+                for note in ephemeral_system_prompts
+                if note
+            ]
+            if force_final:
+                outbound_ephemeral.append(
+                    {"role": "system", "content": FORCED_FINAL_CONTRACT}
+                )
             if detect_utterance_language(user_text) == "en":
-                messages = [
-                    *messages,
+                outbound_ephemeral.append(
                     {
                         "role": "system",
                         "content": "The user is speaking English. Reply strictly in natural, concise English (no Chinese).",
-                    },
-                ]
+                    }
+                )
+            if outbound_ephemeral:
+                messages = [*messages, *outbound_ephemeral]
             if elided:
                 self._mark_run(
                     runtime,

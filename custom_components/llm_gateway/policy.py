@@ -3,13 +3,44 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import TYPE_CHECKING, Any
 
 from .capabilities import RouteDecision, decide_route
+from .genui_tools import GENUI_TOOL_NAME
 from .ha_tool_names import canonical_ha_tool_name
+from .household_mode import HOUSEHOLD_MODE_TOOL_NAME
+from .intercom_tools import INTERCOM_TOOL_NAME
+from .roommind_tools import ROOMMIND_CONTROL_TOOL_NAME, ROOMMIND_STATUS_TOOL_NAME
+from .timer_tools import TIMER_TOOL_NAME
+from .todo_tools import (
+    TODO_ADD_TOOL_NAME,
+    TODO_COMPLETE_TOOL_NAME,
+    TODO_GET_TOOL_NAME,
+    TODO_REMOVE_TOOL_NAME,
+)
 
 if TYPE_CHECKING:
     from homeassistant.helpers import llm
+
+_ROOMMIND_RELEVANT_RE = re.compile(
+    r"(roommind|自动温控|智能温控|智能调温|自动调温|全局温控|全屋温控|温控|"
+    r"空调|暖气|地暖|冷气|制冷|制热|除湿|新风|通风|风扇|循环扇|加湿|"
+    r"太热|太冷|闷热|降温|升温|温度|湿度|舒适|度假模式|"
+    r"climate|thermostat|hvac|room\s*temp|cooling|heating|airflow|"
+    r"too\s+(?:hot|cold|warm|humid))",
+    re.IGNORECASE,
+)
+_HOUSEHOLD_MODE_RELEVANT_RE = re.compile(
+    r"(离家|回家|睡眠|晚安|影院|会客|访客|安静|勿扰|场景|模式|"
+    r"away\s+mode|sleep\s+mode|guest\s+mode|home\s+mode|quiet\s+mode)",
+    re.IGNORECASE,
+)
+_GENUI_RELEVANT_RE = re.compile(
+    r"(卡片|屏幕|显示|展示|看看|列表|清单|图表|详情|"
+    r"card|screen|display|show\s+me|chart|dashboard)",
+    re.IGNORECASE,
+)
 
 HIGH_RISK_DOMAINS = {
     "lock",
@@ -62,6 +93,81 @@ def should_force_search_in_voice_path(
     return route.next_action == "search" and should_allow_search(text, route)
 
 
+def effective_allowed_tools(
+    route_decision: RouteDecision,
+    user_text: str = "",
+) -> frozenset[str]:
+    """Return the canonical allowed tool set shared by visibility and policy checks."""
+    allowed = set(route_decision.allowed_tools)
+    forbidden = set(getattr(route_decision, "forbidden_tools", ()) or ())
+    metadata = getattr(route_decision, "metadata", None) or {}
+    domain = str(metadata.get("domain") or "").lower()
+    matched_cap = str(getattr(route_decision, "matched_capability", "") or "").lower()
+    control_scope = str(metadata.get("control_scope") or "").lower()
+
+    is_roommind_relevant = (
+        domain in {"climate", "fan", "humidifier"}
+        or route_decision.task_type
+        in {"indoor_environment_query", "home_temperature_summary"}
+        or "roommind" in matched_cap
+        or "climate" in matched_cap
+        or "roommind" in control_scope
+        or bool(user_text and _ROOMMIND_RELEVANT_RE.search(user_text))
+    )
+    if (
+        (is_roommind_relevant or not user_text)
+        and "GetLiveContext" in allowed
+        and route_decision.task_family
+        in {"home_state", "home_control", "home_inventory", "home_capability"}
+    ):
+        allowed.add(ROOMMIND_STATUS_TOOL_NAME)
+    if (
+        is_roommind_relevant
+        and route_decision.task_family
+        in {"home_control", "home_state", "household_mode"}
+        and (
+            {"HassCallService", "HassTurnOn", "HassTurnOff"} & allowed
+            or route_decision.requires_llm
+        )
+        and not ({"HassCallService", "HassTurnOn"} & forbidden)
+    ):
+        allowed.add(ROOMMIND_CONTROL_TOOL_NAME)
+
+    if (
+        route_decision.task_family == "household_mode"
+        or (
+            route_decision.task_family == "home_control"
+            and bool(user_text and _HOUSEHOLD_MODE_RELEVANT_RE.search(user_text))
+        )
+    ) and not ({"HassCallService", "HassTurnOn"} & forbidden):
+        allowed.add(HOUSEHOLD_MODE_TOOL_NAME)
+
+    if route_decision.task_family == "list_management":
+        allowed.add(TODO_GET_TOOL_NAME)
+        if not ({"HassCallService", "HassTurnOn"} & forbidden):
+            allowed.update(
+                {TODO_ADD_TOOL_NAME, TODO_COMPLETE_TOOL_NAME, TODO_REMOVE_TOOL_NAME}
+            )
+
+    if route_decision.task_family == "timer_control":
+        allowed.add(TIMER_TOOL_NAME)
+
+    if route_decision.task_family == "intercom" and not (
+        {"HassCallService"} & forbidden
+    ):
+        allowed.add(INTERCOM_TOOL_NAME)
+
+    if route_decision.task_family in {"list_management", "timer_control"} or (
+        route_decision.task_family
+        in {"home_state", "external_current_info", "location_dependent_query"}
+        and bool(user_text and _GENUI_RELEVANT_RE.search(user_text))
+    ):
+        allowed.add(GENUI_TOOL_NAME)
+
+    allowed -= forbidden
+    return frozenset(allowed)
+
+
 def validate_tool_call(  # noqa: PLR0911
     tool_call: llm.ToolInput,
     user_text: str,
@@ -95,8 +201,9 @@ def validate_tool_call(  # noqa: PLR0911
         )
 
     # Model-visible schemas are guidance, not execution authority. Validate
-    # every proposed call against the committed route before any dispatch.
-    if canonical_ha_tool_name(tool_call.tool_name) not in route.allowed_tools:
+    # every proposed call against the canonical effective tool scope.
+    allowed_tools = effective_allowed_tools(route, user_text=user_text)
+    if canonical_ha_tool_name(tool_call.tool_name) not in allowed_tools:
         return PolicyDecision(
             allowed=False,
             reason="tool_not_allowed",
@@ -105,14 +212,21 @@ def validate_tool_call(  # noqa: PLR0911
                 route,
                 blocked_reason="tool_not_allowed",
                 policy_name="committed_tool_scope",
+                effective_tools=allowed_tools,
             ),
         )
 
     if not _is_home_action(tool_call.tool_name):
-        return PolicyDecision(allowed=True, metadata=_policy_metadata(route))
+        return PolicyDecision(
+            allowed=True,
+            metadata=_policy_metadata(route, effective_tools=allowed_tools),
+        )
 
     if not _requires_confirmation(tool_call):
-        return PolicyDecision(allowed=True, metadata=_policy_metadata(route))
+        return PolicyDecision(
+            allowed=True,
+            metadata=_policy_metadata(route, effective_tools=allowed_tools),
+        )
 
     if _contains_confirmation(user_text):
         return PolicyDecision(allowed=True, metadata={"confirmed": True})
@@ -127,6 +241,7 @@ def validate_tool_call(  # noqa: PLR0911
             blocked_reason="confirmation_required",
             user_visible_action="ask_confirmation",
             policy_name="high_risk_confirmation",
+            effective_tools=allowed_tools,
             extra={"risk": "high", "target": target},
         ),
     )
@@ -148,6 +263,7 @@ def _policy_metadata(
     blocked_reason: str = "",
     user_visible_action: str = "",
     policy_name: str = "",
+    effective_tools: frozenset[str] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -155,7 +271,11 @@ def _policy_metadata(
         "task_type": route.task_type,
         "blocked_reason": blocked_reason,
         "user_visible_action": user_visible_action or route.next_action,
-        "allowed_tools": list(route.allowed_tools),
+        "allowed_tools": (
+            sorted(effective_tools)
+            if effective_tools is not None
+            else list(route.allowed_tools)
+        ),
         "missing_requirements": list(route.missing_requirements),
         "policy_name": policy_name,
         **(extra or {}),

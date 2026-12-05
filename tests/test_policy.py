@@ -8,7 +8,9 @@ import pytest
 from homeassistant.helpers import llm
 
 from custom_components.llm_gateway.capabilities import decide_route
+from custom_components.llm_gateway.conversation import _filter_visible_tools
 from custom_components.llm_gateway.policy import (
+    effective_allowed_tools,
     should_allow_search,
     should_force_search_in_voice_path,
     validate_tool_call,
@@ -230,3 +232,87 @@ def test_other_namespaces_cannot_borrow_an_authorized_suffix():
         id="other-namespace", tool_name="thirdparty__GetLiveContext", tool_args={}
     )
     assert not validate_tool_call(call, "卧室温度现在多少？", route).allowed
+
+
+def test_roommind_control_exposed_and_allowed_for_climate_llm_turn():
+    """Live bug regression (2026-11-30 07:05): roommind_control must not be blocked when exposed."""
+    user_text = "卧室有点太热了，帮我调一下自动温控"
+    route = replace(
+        decide_route(user_text),
+        task_family="home_control",
+        requires_llm=True,
+        allowed_tools=("HassTurnOn", "HassTurnOff", "HassCallService", "GetLiveContext"),
+    )
+    all_tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in (
+            "HassTurnOn",
+            "HassTurnOff",
+            "HassCallService",
+            "GetLiveContext",
+            "roommind_get_status",
+            "roommind_control",
+            "todo_get_items",
+            "todo_add_item",
+            "timer_control",
+            "household_announce",
+            "household_mode_set",
+            "render_ui_card",
+        )
+    ]
+    visible = _filter_visible_tools(all_tools, route, user_text=user_text)
+    visible_names = {t["function"]["name"] for t in visible}
+    assert "roommind_control" in visible_names
+    assert "roommind_get_status" in visible_names
+    # Unrelated coeffect tools are NOT dumped onto climate/home_control turns.
+    assert not ({"todo_get_items", "todo_add_item", "timer_control", "household_announce"} & visible_names)
+
+    # Every visible tool must be allowed by validate_tool_call (policy alignment).
+    for name in visible_names:
+        call = llm.ToolInput(id=f"c-{name}", tool_name=name, tool_args={"area": "卧室"})
+        decision = validate_tool_call(call, user_text, route)
+        assert decision.allowed, f"Visible tool {name} was rejected: {decision.reason}"
+
+
+def test_plain_home_state_and_control_exclude_unrelated_coeffect_tools():
+    all_tools = [
+        {"type": "function", "function": {"name": name}}
+        for name in (
+            "HassTurnOn",
+            "HassTurnOff",
+            "HassCallService",
+            "GetLiveContext",
+            "roommind_get_status",
+            "roommind_control",
+            "todo_get_items",
+            "todo_add_item",
+            "timer_control",
+            "household_announce",
+            "household_mode_set",
+            "render_ui_card",
+        )
+    ]
+    light_state_text = "客厅灯开着吗？"
+    light_state_route = decide_route(light_state_text)
+    visible_state = {
+        t["function"]["name"]
+        for t in _filter_visible_tools(all_tools, light_state_route, user_text=light_state_text)
+    }
+    assert visible_state == {"GetLiveContext"}
+
+    light_ctrl_text = "把卧室灯调暗一点"
+    light_ctrl_route = replace(
+        decide_route(light_ctrl_text),
+        task_family="home_control",
+        allowed_tools=("HassTurnOn", "HassTurnOff", "HassCallService"),
+    )
+    visible_ctrl = {
+        t["function"]["name"]
+        for t in _filter_visible_tools(all_tools, light_ctrl_route, user_text=light_ctrl_text)
+    }
+    assert visible_ctrl == {"HassTurnOn", "HassTurnOff", "HassCallService"}
+    assert effective_allowed_tools(light_ctrl_route, user_text=light_ctrl_text) == {
+        "HassTurnOn",
+        "HassTurnOff",
+        "HassCallService",
+    }

@@ -306,3 +306,296 @@ async def test_privacy_clear_history_and_ui_go_home(
         hass, "回到主界面。", None, Context(), agent_id=agent_id
     )
     assert "已返回主界面" in res_home.response.speech["plain"]["speech"]
+
+
+async def test_ephemeral_prompts_do_not_leak_across_turns(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """Weather forecast context and FORCED_FINAL_CONTRACT must stay out of chat_log.content."""
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    _set_weather_jingan(hass)
+    _register_jingan_forecasts(hass)
+    agent_id = await _setup_agent(
+        hass,
+        mock_config_entry,
+        {CONF_LLM_HASS_API: "assist", CONF_DIAGNOSTIC_TRACES: True},
+    )
+
+    seen_calls: list[list[dict]] = []
+
+    async def _fake_completion(**kwargs):
+        seen_calls.append(kwargs["messages"])
+        if len(seen_calls) == 1:
+            return ChatFallbackResult(
+                message={"role": "assistant", "content": "Tomorrow is sunny, bring a light jacket."},
+                provider={"name": "primary", "fallback_used": False},
+                attempts=[],
+            )
+        return ChatFallbackResult(
+            message={"role": "assistant", "content": "Sure, happy to help."},
+            provider={"name": "primary", "fallback_used": False},
+            attempts=[],
+        )
+
+    with patch(
+        "custom_components.llm_gateway.conversation.async_chat_completion_with_fallback",
+        side_effect=_fake_completion,
+    ):
+        res1 = await conversation.async_converse(
+            hass,
+            "What's tomorrow's weather and what should I wear?",
+            "conv-ephemeral",
+            Context(),
+            agent_id=agent_id,
+        )
+        res2 = await conversation.async_converse(
+            hass,
+            "你好呀",
+            res1.conversation_id,
+            Context(),
+            agent_id=agent_id,
+        )
+
+    assert len(seen_calls) == 2
+    # Turn 1 received ephemeral local weather forecast context + English reminder.
+    assert any(
+        "Local weather forecast context" in str(m.get("content") or "")
+        for m in seen_calls[0]
+        if m.get("role") == "system"
+    )
+    # Turn 2 MUST NOT inherit Turn 1's weather forecast context or English reminder.
+    assert not any(
+        "Local weather forecast context" in str(m.get("content") or "")
+        for m in seen_calls[1]
+        if m.get("role") == "system"
+    )
+    assert not any(
+        "The user is speaking English" in str(m.get("content") or "")
+        for m in seen_calls[1]
+        if m.get("role") == "system"
+    )
+    assert res2.response.speech["plain"]["speech"]
+
+
+async def test_session_memory_replaces_stale_slice_instead_of_accumulating(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """_async_compose_turn_context replaces prior session_memory system messages."""
+    from custom_components.llm_gateway.context import TurnContextRequest
+
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    agent_id = await _setup_agent(hass, mock_config_entry, {})
+    agent = conversation.async_get_agent(hass, agent_id)
+    runtime = mock_config_entry.runtime_data
+
+    chat_log = conversation.ChatLog(hass, "conv-mem-replace")
+    chat_log.content.append(conversation.SystemContent(content="Base system prompt"))
+    chat_log.content.append(conversation.UserContent(content="hello"))
+
+    await runtime.memory.async_record_turn("conv-mem-replace", "turn1", "reply1")
+    await agent._async_compose_turn_context(
+        chat_log,
+        runtime,
+        TurnContextRequest(conversation_id="conv-mem-replace", route_kind="fast", task_type="general_conversation"),
+        "run-1",
+    )
+    await runtime.memory.async_record_turn("conv-mem-replace", "turn2", "reply2")
+    await agent._async_compose_turn_context(
+        chat_log,
+        runtime,
+        TurnContextRequest(conversation_id="conv-mem-replace", route_kind="fast", task_type="general_conversation"),
+        "run-2",
+    )
+
+    mem_slices = [
+        item.content
+        for item in chat_log.content
+        if isinstance(item, conversation.SystemContent)
+        and "以下是助手可用的本地记忆。" in str(item.content or "")
+    ]
+    assert len(mem_slices) == 1
+    assert "turn2" in mem_slices[0]
+
+
+async def test_lazy_provide_llm_data_skipped_on_local_fast_paths(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """Local fast-paths (time/calendar, stable fact, local weather) skip async_provide_llm_data."""
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    _set_weather_jingan(hass)
+    _register_jingan_forecasts(hass)
+    agent_id = await _setup_agent(
+        hass,
+        mock_config_entry,
+        {CONF_LLM_HASS_API: "assist", CONF_DIAGNOSTIC_TRACES: True},
+    )
+
+    with patch(
+        "homeassistant.components.conversation.ChatLog.async_provide_llm_data",
+        autospec=True,
+    ) as provide_mock:
+        res_time = await conversation.async_converse(
+            hass, "现在几点了？", None, Context(), agent_id=agent_id
+        )
+        res_weather = await conversation.async_converse(
+            hass, "What's tomorrow's weather?", None, Context(), agent_id=agent_id
+        )
+
+    assert res_time.response.speech["plain"]["speech"]
+    assert res_weather.response.speech["plain"]["speech"]
+    provide_mock.assert_not_called()
+
+
+def test_entity_inventory_trimmed_when_only_non_ha_tools_exposed() -> None:
+    """Entity inventory should be trimmed for search_web, todo_*, and timer_control turns."""
+    from custom_components.llm_gateway.conversation import _needs_ha_entity_inventory
+
+    search_route = decide_route("帮我网上查一下今天的天气")
+    todo_route = decide_route("帮我整理一下待办事项里的优先级")
+    timer_route = decide_route("设一个5分钟的计时器")
+    home_route = decide_route("客厅灯开着吗？")
+
+    assert not _needs_ha_entity_inventory(
+        [{"type": "function", "function": {"name": "search_web"}}], search_route
+    )
+    assert not _needs_ha_entity_inventory(
+        [{"type": "function", "function": {"name": "todo_get_items"}}], todo_route
+    )
+    assert not _needs_ha_entity_inventory(
+        [{"type": "function", "function": {"name": "timer_control"}}], timer_route
+    )
+    assert _needs_ha_entity_inventory(
+        [{"type": "function", "function": {"name": "GetLiveContext"}}], home_route
+    )
+    assert _needs_ha_entity_inventory(
+        [{"type": "function", "function": {"name": "HassTurnOn"}}],
+        decide_route("把卧室灯调暗一点"),
+    )
+
+
+async def test_dialogue_frames_do_not_accumulate_empty_entries_and_prune_ttl(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """Normal turns must not leave empty DialogueFrameStack entries; stale frames are pruned."""
+    import time
+
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    agent_id = await _setup_agent(hass, mock_config_entry, {})
+    agent = conversation.async_get_agent(hass, agent_id)
+
+    await conversation.async_converse(
+        hass, "现在几点了？", "conv-no-frame-1", Context(), agent_id=agent_id
+    )
+    await conversation.async_converse(
+        hass, "现在几点了？", "conv-no-frame-2", Context(), agent_id=agent_id
+    )
+    assert agent._dialogue_frames == {}
+
+    # Seed an expired frame and verify pruning evicts it.
+    stack = DialogueFrameStack()
+    frame = dialogue_frame_from_route("f-stale", decide_route("明天的天气怎么样？"))
+    assert frame is not None
+    stack.push(frame)
+    agent._dialogue_frames["stale-key"] = stack
+    agent._dialogue_frames_updated_at["stale-key"] = time.monotonic() - 3600.0
+    agent._prune_dialogue_frames()
+    assert "stale-key" not in agent._dialogue_frames
+
+
+async def test_satellite_area_id_fallback_passed_to_turn_context(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """When route_decision has no explicit area, satellite area_id is passed into TurnContextRequest."""
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
+
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    agent_id = await _setup_agent(hass, mock_config_entry, {})
+    area = ar.async_get(hass).async_create("书房")
+    dev_reg = dr.async_get(hass)
+    device = dev_reg.async_get_or_create(
+        config_entry_id=mock_config_entry.entry_id,
+        identifiers={("llm_gateway", "sat-study")},
+        name="Study Satellite",
+    )
+    dev_reg.async_update_device(device.id, area_id=area.id)
+
+    agent = conversation.async_get_agent(hass, agent_id)
+    captured_requests = []
+    orig_compose = agent._async_compose_turn_context
+
+    async def _capture_compose(chat_log, runtime, request, run_id):
+        captured_requests.append(request)
+        return await orig_compose(chat_log, runtime, request, run_id)
+
+    async def _fake_completion(**_kwargs):
+        return ChatFallbackResult(
+            message={"role": "assistant", "content": "好的。"},
+            provider={"name": "primary", "fallback_used": False},
+            attempts=[],
+        )
+
+    with (
+        patch.object(agent, "_async_compose_turn_context", side_effect=_capture_compose),
+        patch(
+            "custom_components.llm_gateway.conversation.async_chat_completion_with_fallback",
+            side_effect=_fake_completion,
+        ),
+    ):
+        await conversation.async_converse(
+            hass,
+            "给我讲个简短笑话",
+            "conv-sat-area",
+            Context(),
+            agent_id=agent_id,
+            device_id=device.id,
+        )
+
+    assert len(captured_requests) == 1
+    assert captured_requests[0].area_id == area.id
+
+
+async def test_weather_context_uses_effective_text_for_metric_and_language(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """_async_try_weather_context uses effective_text (not raw user_input.text)."""
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-a3b-instruct"}]})
+    _set_weather_jingan(hass)
+    _register_jingan_forecasts(hass)
+    agent_id = await _setup_agent(hass, mock_config_entry, {})
+    agent = conversation.async_get_agent(hass, agent_id)
+
+    user_input = conversation.ConversationInput(
+        text="上海",
+        context=Context(),
+        conversation_id="conv-weather-eff",
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=agent_id,
+    )
+    chat_log = conversation.ChatLog(hass, "conv-weather-eff")
+    chat_log.content.append(conversation.UserContent(content="上海"))
+    effective_text = "What is the weather in Shanghai tomorrow?"
+    route_decision = decide_route(effective_text)
+    from custom_components.llm_gateway.first_response import decide_first_response
+
+    first_response = decide_first_response(effective_text, route_decision)
+    runtime = mock_config_entry.runtime_data
+    run_id = runtime.voice_runs.start(conversation_id="conv-weather-eff", user_text="上海")
+    turn_token = runtime.turn_controller.start(run_id, scope="default").token
+
+    res = await agent._async_try_weather_context(
+        user_input,
+        chat_log,
+        0.0,
+        first_response,
+        route_decision,
+        run_id,
+        turn_token,
+        effective_text=effective_text,
+    )
+    assert res is not None
+    speech = res.response.speech["plain"]["speech"]
+    # English effective_text yields English weather answer even though raw user_input.text was "上海".
+    assert any(word in speech.lower() for word in ("tomorrow", "sunny", "cloudy", "°c", "degrees"))
