@@ -599,3 +599,48 @@ async def test_weather_context_uses_effective_text_for_metric_and_language(
     speech = res.response.speech["plain"]["speech"]
     # English effective_text yields English weather answer even though raw user_input.text was "上海".
     assert any(word in speech.lower() for word in ("tomorrow", "sunny", "cloudy", "°c", "degrees"))
+
+
+def test_strip_leading_wakeword_one_shot() -> None:
+    """One-Shot utterances strip leading wakeword only when a command follows."""
+    from custom_components.llm_gateway.conversation import strip_leading_wakeword
+
+    assert strip_leading_wakeword("Alexa 关掉卧室灯") == "关掉卧室灯"
+    assert strip_leading_wakeword("Alexa, turn off the bedroom light") == "turn off the bedroom light"
+    assert strip_leading_wakeword("Hey Alexa，卧室现在几度？") == "卧室现在几度？"
+    assert strip_leading_wakeword("Alexa") == "Alexa"
+    assert strip_leading_wakeword("卧室现在几度？") == "卧室现在几度？"
+
+
+async def test_followup_filler_noise_ignored_silently(
+    hass, aioclient_mock, mock_config_entry
+) -> None:
+    """Brief filler/noise during an active clarifying frame exits silently without error."""
+    from custom_components.llm_gateway.dialogue import (
+        DialogueFrameStack,
+        dialogue_pending_key,
+    )
+
+    aioclient_mock.get(MODELS_URL, json={"data": [{"id": "qwen/qwen3-next-80b-instruct"}]})
+    agent_id = await _setup_agent(
+        hass,
+        mock_config_entry,
+        {CONF_LLM_HASS_API: "assist"},
+    )
+    entry = mock_config_entry
+    agent = conversation.async_get_agent(hass, agent_id)
+    assert agent is not None
+    stack = DialogueFrameStack()
+    frame = dialogue_frame_from_route("f-1", decide_route("What's tomorrow's weather?"))
+    assert frame is not None
+    stack.push(frame)
+    conv_id = "conv-followup-noise"
+    pending_key = dialogue_pending_key(conv_id, "", entry.entry_id)
+    agent._dialogue_frames[pending_key] = stack
+
+    res = await conversation.async_converse(
+        hass, "嗯。", conv_id, Context(), agent_id=agent_id
+    )
+    assert res.response.speech["plain"]["speech"] == "好的。"
+    assert res.continue_conversation is False
+    assert pending_key not in agent._dialogue_frames

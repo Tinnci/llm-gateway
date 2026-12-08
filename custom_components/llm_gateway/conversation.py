@@ -196,6 +196,38 @@ _USER_MUTATION_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LEADING_WAKEWORD_RE = re.compile(
+    r"^\s*(?:hey\s+|ok\s+|hi\s+)?(?:alexa|艾莉克莎|阿莱克莎)(?:[\s,，:：.!！。]+|$)",
+    re.IGNORECASE,
+)
+_FOLLOWUP_FILLER_NOISE_RE = re.compile(
+    r"^(?:[嗯啊哦呃唉额诶哈嘛呢吧呀]+|uh+|um+|ah+|oh+|hmm+|er+)[，。,.!！？?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def is_followup_filler_noise(text: str) -> bool:
+    """Return True when follow-up capture only picked up brief acoustic filler/noise."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return True
+    if all(ch in "，。,.!！？?…~～-—_ \t" for ch in cleaned):
+        return True
+    return bool(_FOLLOWUP_FILLER_NOISE_RE.fullmatch(cleaned))
+
+
+def strip_leading_wakeword(text: str) -> str:
+    """Strip a leading wakeword prefix from One-Shot utterances when a command follows."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return cleaned
+    match = _LEADING_WAKEWORD_RE.match(cleaned)
+    if not match:
+        return cleaned
+    remainder = cleaned[match.end() :].strip()
+    return remainder if remainder else cleaned
+
+
 LIVE_CONTEXT_TOOL_NAME = "GetLiveContext"
 _LIVE_CONTEXT_ENTITY_HINT_TERMS = (
     "天气",
@@ -973,7 +1005,12 @@ class LLMGatewayConversationEntity(
         """Process one user turn."""
         started = time.monotonic()
         # HA allocates the first conversation ID on the chat log, not the input.
-        user_input = replace(user_input, conversation_id=chat_log.conversation_id)
+        cleaned_text = strip_leading_wakeword(user_input.text)
+        user_input = replace(
+            user_input,
+            conversation_id=chat_log.conversation_id,
+            text=cleaned_text,
+        )
         options = self.entry.options
         runtime = self.entry.runtime_data
         run_id = runtime.voice_runs.start(
@@ -1063,6 +1100,27 @@ class LLMGatewayConversationEntity(
             self.entry.entry_id,
         )
         existing_stack = self._dialogue_frames.get(pending_key)
+        if (
+            existing_stack is not None
+            and existing_stack.active_frame() is not None
+            and is_followup_filler_noise(user_input.text)
+        ):
+            self._drop_dialogue_frame(pending_key)
+            self._mark_run(
+                runtime,
+                run_id,
+                "followup_noise_ignored",
+                attrs={"interaction_state": "idle"},
+            )
+            await self._speak(chat_log, "好的。")
+            return await self._async_finalize_turn(
+                user_input,
+                chat_log,
+                started,
+                {"kind": "local_dialogue_control", "model": "followup_noise_filter"},
+                run_id,
+                turn_token,
+            )
         frame_stack = (
             existing_stack if existing_stack is not None else DialogueFrameStack()
         )
