@@ -34,9 +34,10 @@ def is_roommind_available(hass: HomeAssistant | None) -> bool:
         if services.has_service("roommind", "set_override"):
             return True
     states = getattr(hass, "states", None)
-    if states is not None and states.get("switch.roommind_climate_control") is not None:
-        return True
-    return False
+    return (
+        states is not None
+        and states.get("switch.roommind_climate_control") is not None
+    )
 
 
 def roommind_tool_specs(tool_name: str, hass: HomeAssistant | None = None) -> list[dict[str, Any]]:

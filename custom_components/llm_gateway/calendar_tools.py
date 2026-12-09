@@ -181,7 +181,7 @@ def gregorian_to_lunar(d: date) -> tuple[int, int, int, bool]:
         ws1_jd, ws1_d = ws_date(d.year + 1)
     else:
         ws0_jd, ws0_d = ws_prev_jd, ws_prev_d
-        ws1_jd, ws1_d = ws_curr_jd, ws_curr_d
+        _, ws1_d = ws_curr_jd, ws_curr_d
 
     nm = _new_moon_jd(ws0_jd)
     while _jd_to_cst_date(nm) > ws0_d:

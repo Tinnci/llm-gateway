@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 from homeassistant.components import conversation
@@ -126,7 +127,9 @@ async def test_unverified_mutation_claim_guard_retries_and_blocks_fake_claim(
 
     class _FakeToolsApi:
         custom_serializer = None
-        tools = [SimpleNamespace(name="HassTurnOn", description="Turn on", parameters=vol.Schema({}))]
+        tools: ClassVar[list[Any]] = [
+            SimpleNamespace(name="HassTurnOn", description="Turn on", parameters=vol.Schema({}))
+        ]
 
     async def _provide_api(self, *_args, **_kwargs):
         self.llm_api = _FakeToolsApi()

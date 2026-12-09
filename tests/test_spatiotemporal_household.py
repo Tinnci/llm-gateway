@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 from homeassistant.components import conversation
 from homeassistant.core import Context
 

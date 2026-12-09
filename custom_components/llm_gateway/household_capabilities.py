@@ -6,7 +6,6 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import Context
-from homeassistant.helpers import area_registry as ar
 
 from .const import DOMAIN
 from .genui_tools import KUKUI_AGENT_URL

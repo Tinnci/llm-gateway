@@ -10,10 +10,11 @@ on:
         description: Version segment to bump automatically
         type: choice
         options:
+          - auto
           - patch
           - minor
           - major
-        default: patch
+        default: auto
 
 permissions:
   contents: read
@@ -24,10 +25,12 @@ concurrency:
 
 jobs:
   verify:
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'Release v')
     uses: ./.github/workflows/validate.yaml
 
   release-zip:
     needs: verify
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -115,7 +118,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add pyproject.toml custom_components/llm_gateway/manifest.json uv.lock
-          git commit -m "Release $RELEASE_TAG"
+          git commit -m "Release $RELEASE_TAG [skip ci]"
           git tag -a "$RELEASE_TAG" -m "$RELEASE_TAG"
           git push --atomic origin "HEAD:main" "refs/tags/$RELEASE_TAG"
 

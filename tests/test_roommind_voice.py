@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.llm_gateway.capabilities import decide_route
@@ -277,7 +275,6 @@ async def test_roommind_llm_tools_registration_visibility_and_execution(
     assert {ROOMMIND_STATUS_TOOL_NAME, ROOMMIND_CONTROL_TOOL_NAME} <= names
 
     route_state = decide_route("卧室为什么还在制热？")
-    route_ctrl = decide_route("客厅空调提示怎么回事")
     specs = [
         spec
         for t in tools

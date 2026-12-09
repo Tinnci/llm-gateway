@@ -4,10 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import pytest
 from homeassistant.components import conversation
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 

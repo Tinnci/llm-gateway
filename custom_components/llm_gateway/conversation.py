@@ -118,18 +118,9 @@ from .search import (
     SEARCH_TOOL_NAME,
     mark_external_tool_calls,
 )
-from .genui_tools import GENUI_TOOL_NAME, async_publish_ui_card
-from .household_mode import HOUSEHOLD_MODE_TOOL_NAME
-from .intercom_tools import INTERCOM_TOOL_NAME
+from .genui_tools import async_publish_ui_card
 from .roommind_tools import ROOMMIND_CONTROL_TOOL_NAME, ROOMMIND_STATUS_TOOL_NAME
 from .static_context import render_device_inventory
-from .timer_tools import TIMER_TOOL_NAME
-from .todo_tools import (
-    TODO_ADD_TOOL_NAME,
-    TODO_COMPLETE_TOOL_NAME,
-    TODO_GET_TOOL_NAME,
-    TODO_REMOVE_TOOL_NAME,
-)
 from .tools_registry import (
     build_external_tool_specs,
     enabled_external_tools,
@@ -3212,7 +3203,12 @@ class LLMGatewayConversationEntity(
                     sanitizer = _StreamSpeechSanitizer()
                     emitted_chars = 0
 
-                    async def _delta_gen():
+                    async def _delta_gen(
+                        _messages=messages,
+                        _iteration=iteration,
+                        _sanitizer=sanitizer,
+                        _holder=stream_result_holder,
+                    ):
                         nonlocal emitted_chars
                         yield {"role": "assistant"}
                         async for item in async_stream_chat_completion_with_fallback(
@@ -3220,7 +3216,7 @@ class LLMGatewayConversationEntity(
                             primary_client=client,
                             route=route,
                             options=options,
-                            messages=messages,
+                            messages=_messages,
                             tools=None,
                             tool_choice=None,
                             temperature=options.get(
@@ -3235,17 +3231,17 @@ class LLMGatewayConversationEntity(
                                 run_id,
                                 turn_token,
                                 reason="stale_during_stream",
-                                iteration=iteration,
+                                iteration=_iteration,
                             ):
                                 return
                             if item.get("type") == "delta":
-                                clean = sanitizer.feed(str(item.get("content") or ""))
+                                clean = _sanitizer.feed(str(item.get("content") or ""))
                                 if clean:
                                     emitted_chars += len(clean)
                                     yield {"content": clean}
                             elif item.get("type") == "result":
-                                stream_result_holder["result"] = item["result"]
-                        tail = sanitizer.flush()
+                                _holder["result"] = item["result"]
+                        tail = _sanitizer.flush()
                         if tail:
                             emitted_chars += len(tail)
                             yield {"content": tail}

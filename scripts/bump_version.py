@@ -59,6 +59,31 @@ def current_version() -> str:
     return unique[0]
 
 
+def infer_bump_from_commits() -> str:
+    """Infer major/minor/patch bump from conventional commits since the latest v* tag."""
+    try:
+        latest_tag = subprocess.check_output(
+            ["git", "describe", "--tags", "--match", "v*", "--abbrev=0"],
+            cwd=REPO_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        rev_range = f"{latest_tag}..HEAD"
+    except subprocess.CalledProcessError:
+        rev_range = "HEAD"
+
+    log = subprocess.check_output(
+        ["git", "log", rev_range, "--format=%s%n%b"],
+        cwd=REPO_ROOT,
+        text=True,
+    )
+    if "BREAKING CHANGE" in log or re.search(r"(?m)^[a-z]+(?:\([^)]+\))?!:", log):
+        return "major"
+    if re.search(r"(?m)^feat(?:\([^)]+\))?:", log):
+        return "minor"
+    return "patch"
+
+
 def bump_version(version: str, segment: str) -> str:
     major, minor, patch = (int(part) for part in version.split("."))
     if segment == "major":
@@ -105,7 +130,11 @@ def emit_github_output(version: str, tag: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bump", choices=["major", "minor", "patch"], default="patch")
+    parser.add_argument(
+        "--bump",
+        choices=["auto", "major", "minor", "patch"],
+        default="auto",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -113,8 +142,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    segment = infer_bump_from_commits() if args.bump == "auto" else args.bump
     old_version = current_version()
-    new_version = bump_version(old_version, args.bump)
+    new_version = bump_version(old_version, segment)
     new_tag = f"v{new_version}"
 
     existing_tags = subprocess.check_output(
